@@ -6,7 +6,7 @@
 
 安卓真机运行 ACE 的演示：
 
-https://github.com/user-attachments/assets/f3fa260b-ae64-42ad-b1b1-fb1467e8f9e1
+https://github.com/user-attachments/assets/9363c829-21b4-477c-b5fc-3376c438aa83
 
 ACE 基于 [CE/WM](https://github.com/erhoof/cewm) 和 [CERF](https://github.com/gweslab/cerf)，可在 Android 和 Aurora OS 上模拟经典掌上设备。源码位于 [likecq/cewm](https://github.com/likecq/cewm)。仓库和公开构建都不包含 ROM 镜像。
 
