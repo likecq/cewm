@@ -27,6 +27,8 @@ inline const Known kKnown[] = {
     {"c48e280fe8bedd7d78454903de59f07c920cefe3da0418f16493aab14f024848", "Windows Mobile 6.5 (240x400)", "devemu_wqvga", 240, 400, true},
     {"9ec1cc0b7558d9ac5ea34012a2f3bd258f48a178085de29eb581fc6922465a5f", "Windows Mobile 6.5 (480x800)", "devemu_wvga", 480, 800, true},
     {"75d45b3166d4420f5f5b712e6771e90154d9c162843866b48d1c764fc65920a5", "Windows Mobile 6.1 (QVGA)", "devemu", 240, 320, false},
+    {"37e0b09e1f725aa97cdb60185c86fe7b03ffe0b7852a4368b7049da024d491e2", "Windows Mobile 6.0 (简体中文, QVGA)", "devemu", 240, 320, false},
+    {"2122359b4e65271c032f313d6f089a229a86c3ec42310674af9124558a441fbf", "Windows Embedded CE 6.0 (XP, QVGA)", "devemu", 240, 320, false},
     {"6658d05c26a2f000fd37762f12633c078f033004e9e0ec1c8388b7278d7d9799", "Windows Mobile 6.1 (VGA)", "devemu_vga", 480, 640, false},
     {"6f5c20c5e41b79a7d95b817c476c9fad57932d8198b33f0cd116614dd31313dd", "Windows Mobile 6.0 (русский, QVGA)", "devemu", 240, 320, false},
     {"07ec007f4b642a36761269a87c6f984e5bf685bdd1aee252af2bf091ab593140", "Windows Mobile 6.0 (русский, VGA)", "devemu_vga", 480, 640, false},

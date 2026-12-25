@@ -7,8 +7,8 @@ android {
         applicationId "ru.erhoof.cewm"
         minSdkVersion 26
         targetSdkVersion 34
-        versionCode 2
-        versionName "1.4.0"
+        versionCode 3
+        versionName "1.4.1"
         ndk { abiFilters 'arm64-v8a' }
     }
     sourceSets.main {
@@ -18,4 +18,28 @@ android {
     }
     packagingOptions { jniLibs { useLegacyPackaging true } }
     lint { abortOnError false }
+    signingConfigs {
+        release {
+            // Same key as the debug installs on the test phone, so a release package can replace them.
+            storeFile file("${System.getProperty('user.home')}/.android/debug.keystore")
+            storePassword "android"
+            keyAlias "androiddebugkey"
+            keyPassword "android"
+        }
+    }
+    buildTypes {
+        release {
+            debuggable false
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+}
+dependencies {
+    // 3.2.2 needs compileSdk 37. 3.1.1 pulls CameraX 1.5.2, which needs AGP 8.6.
+    // The scanner calls the Bitmap API, so CameraX is pinned to 1.4.1 for this AGP 8.1 build.
+    implementation('io.github.zxing-cpp:android:3.1.1') {
+        exclude group: 'androidx.camera', module: 'camera-core'
+    }
+    implementation 'androidx.camera:camera-core:1.4.1'
 }

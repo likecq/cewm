@@ -35,6 +35,10 @@ struct ArmUnicorn::Impl {
     uint64_t counter[2] = {};
     uint64_t accounted = 0;
     bool redirect = false;
+    bool idle_spin = false;
+    bool mmio_seen = false;
+    uint32_t idle_pc = 0;
+    uint32_t idle_hits = 0;
     std::exception_ptr fault;
     struct Region { Impl* self; uint32_t base; };
     std::vector<std::unique_ptr<Region>> regions;
@@ -126,11 +130,116 @@ struct ArmUnicorn::Impl {
     template<class F> void Callback(F fn) noexcept {
         try { fn(); } catch (...) { fault = std::current_exception(); uc_emu_stop(uc); }
     }
-    static void Block(uc_engine*, uint64_t, uint32_t, void* opaque) {
+    static int32_t SignExtend(uint32_t value, int bits) {
+        const uint32_t sign = 1u << (bits - 1);
+        return int32_t((value ^ sign) - sign);
+    }
+    // Same shape the interpreter treats as the Windows CE idle thread:
+    // loads and compares, then a conditional branch back to the loop start.
+    bool IdleLoopAt(uint32_t pc, uint32_t size, bool thumb) {
+        if (thumb) {
+            // The block hook can still carry Unicorn's unpatched size placeholder.
+            if (size < 6 || size > 24 || (size & 1u)) {
+                size = 0;
+                for (uint32_t i = 0; i < 12; ++i) {
+                    uint16_t in = 0;
+                    if (uc_vmem_read(uc, pc + i * 2u, UC_PROT_READ, &in, 2) != UC_ERR_OK) return false;
+                    if ((in & 0xF000u) == 0xD000u && ((in >> 8) & 0xFu) < 0xEu) { size = (i + 1u) * 2u; break; }
+                }
+            }
+            if (size < 6 || size > 24 || (size & 1u) || (pc & 1u)) return false;
+            uint16_t insns[12];
+            if (uc_vmem_read(uc, pc, UC_PROT_READ, insns, size) != UC_ERR_OK) return false;
+            const uint32_t n = size / 2;
+            const uint16_t last = insns[n - 1];
+            if ((last & 0xF000u) != 0xD000u) return false;
+            const uint32_t cond = (last >> 8) & 0xFu;
+            if (cond >= 0xEu) return false;
+            const uint32_t branch_pc = pc + (n - 1u) * 2u;
+            const uint32_t target = branch_pc + 4u + uint32_t(SignExtend(last & 0xFFu, 8) * 2);
+            if (target != pc) return false;
+            bool saw_load = false;
+            for (uint32_t i = 0; i + 1 < n; ++i) {
+                const uint16_t in = insns[i];
+                const bool load = (in & 0xF800u) == 0x6800u || (in & 0xF800u) == 0x7800u ||
+                                  (in & 0xF800u) == 0x4800u || (in & 0xF000u) == 0x5800u ||
+                                  (in & 0xF800u) == 0x8800u;
+                const bool cmp = (in & 0xF800u) == 0x2800u || (in & 0xFFC0u) == 0x4280u || (in & 0xFFC0u) == 0x42C0u;
+                if (load) saw_load = true;
+                else if (!cmp) return false;
+            }
+            return saw_load;
+        }
+        if (size < 8 || size > 32 || (size & 3u)) {
+            size = 0;
+            for (uint32_t i = 0; i < 8; ++i) {
+                uint32_t in = 0;
+                if (uc_vmem_read(uc, pc + i * 4u, UC_PROT_READ, &in, 4) != UC_ERR_OK) return false;
+                if (((in >> 25) & 7u) == 5u && !(in & (1u << 24))) { size = (i + 1u) * 4u; break; }
+            }
+        }
+        if (size < 8 || size > 32 || (pc & 3u)) return false;
+        uint32_t insns[8];
+        if (uc_vmem_read(uc, pc, UC_PROT_READ, insns, size) != UC_ERR_OK) return false;
+        const uint32_t n = size / 4;
+        const uint32_t last = insns[n - 1];
+        if ((last >> 28) == 0xEu || ((last >> 25) & 7u) != 5u || (last & (1u << 24))) return false;
+        const uint32_t branch_pc = pc + (n - 1u) * 4u;
+        const uint32_t target = branch_pc + 8u + uint32_t(SignExtend(last & 0x00FFFFFFu, 24) << 2);
+        if (target != pc) return false;
+        bool saw_load = false;
+        for (uint32_t i = 0; i + 1 < n; ++i) {
+            const uint32_t in = insns[i];
+            if ((in >> 28) != 0xEu) return false;
+            const uint32_t op = (in >> 26) & 3u;
+            if (op == 1u) {  // single load, pre-indexed, no writeback, not PC
+                const bool load = (in & (1u << 20)) != 0;
+                const bool pre = (in & (1u << 24)) != 0;
+                const bool wb = (in & (1u << 21)) != 0;
+                const uint32_t rd = (in >> 12) & 0xFu;
+                if (!load || !pre || wb || rd == 15u) return false;
+                saw_load = true;
+            } else if (op == 0u) {  // CMP/CMN/TST/TEQ
+                const bool s = (in & (1u << 20)) != 0;
+                const uint32_t opc = (in >> 21) & 0xFu;
+                if (!s || opc < 8u || opc > 11u) return false;
+            } else {
+                return false;
+            }
+        }
+        return saw_load;
+    }
+    void NoteIdleBlock(uint32_t size) {
+        static const bool skip = std::getenv("CEWM_NOIDLESKIP") == nullptr;
+        if (!skip) return;
+        // The patched Unicorn block hook runs once per slice, and its size word
+        // packs the byte length in the low 16 bits. Judge the virtual PC.
+        // A missing size patch leaves the placeholder 0xF8F8F8F8; IdleLoopAt then
+        // measures the loop from the instructions themselves.
+        const uint32_t bytes = size & 0xFFFFu;
+        const uint32_t cpsr = Reg(UC_ARM_REG_CPSR);
+        const bool thumb = (cpsr & 0x20u) != 0;
+        uint32_t pc = Reg(UC_ARM_REG_PC);
+        if (thumb) pc &= ~1u;
+        if ((cpsr & 0x80u) != 0 || !IdleLoopAt(pc, bytes, thumb)) return;
+        idle_spin = true;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            fprintf(stderr, "[UNICORN] idle wait pc=%08X\n", pc);
+        }
+        uc_emu_stop(uc);
+    }
+    static void Block(uc_engine*, uint64_t, uint32_t size, void* opaque) {
         auto& s = *static_cast<Impl*>(opaque);
         s.Callback([&] {
             s.Account();
-            if (s.counter[0] >= s.counter[1] || std::atomic_ref<uint32_t>(s.st.chain_exit_request).load(std::memory_order_relaxed)) uc_emu_stop(s.uc);
+            if (s.counter[0] >= s.counter[1] || std::atomic_ref<uint32_t>(s.st.chain_exit_request).load(std::memory_order_relaxed)) {
+                s.NoteIdleBlock(size);
+                uc_emu_stop(s.uc);
+                return;
+            }
+            s.NoteIdleBlock(size);
         });
     }
     static void Interrupt(uc_engine*, uint32_t number, void* opaque) {
@@ -150,6 +259,7 @@ struct ArmUnicorn::Impl {
         uint64_t value = 0;
         s.Callback([&] {
             s.Account();
+            s.mmio_seen = true;
             const uint32_t pa = r.base + uint32_t(off);
             if (size == 8) value = host::MmioReadDword(s.e.GetSetup().mmio.context, pa);
             else { MmioRoute route; value = host::MmioReadSlow(s.e.GetSetup().mmio.context, pa, MmioWidth(size), route); }
@@ -160,6 +270,7 @@ struct ArmUnicorn::Impl {
         auto& r = *static_cast<Region*>(opaque); auto& s = *r.self;
         s.Callback([&] {
             s.Account();
+            s.mmio_seen = true;
             const uint32_t pa = r.base + uint32_t(off);
             if (size == 8) host::MmioWriteDword(s.e.GetSetup().mmio.context, pa, value);
             else { MmioRoute route; host::MmioWriteSlow(s.e.GetSetup().mmio.context, pa, uint32_t(value), MmioWidth(size), route); }
@@ -233,9 +344,11 @@ uint32_t ArmUnicorn::Run(uint32_t budget) {
     auto& s = *impl_;
     s.BanksIn();
     if (reload_) { s.CpIn(); reload_ = false; }
-    // shortcut: guest polling loops stay in Unicorn; add native idle detection if phone idle CPU warrants it.
+    // CE idle is a RAM poll loop. After it repeats, park the host until the next interrupt or timer.
     s.counter[0] = s.accounted = 0; s.counter[1] = budget;
     s.fault = nullptr;
+    s.idle_spin = false;
+    s.mmio_seen = false;
     uc_err err;
     do {
         s.redirect = false;
@@ -245,7 +358,7 @@ uint32_t ArmUnicorn::Run(uint32_t budget) {
     s.Account(); s.BanksOut(); s.CpOut();
     if (s.fault) std::rethrow_exception(s.fault);
     s.Check(err);
-    if (cewm_uc_take_idle(s.uc)) engine_.Get<ArmInterruptChannel>().EnterIdle();
+    if (s.idle_spin || cewm_uc_take_idle(s.uc)) engine_.Get<ArmInterruptChannel>().EnterIdle();
     return uint32_t(s.counter[0]);
 }
 }

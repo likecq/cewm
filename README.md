@@ -1,10 +1,10 @@
-# CE/WM
+# ACE
 
 **Windows Mobile and Windows CE, back on your phone.**
 
-CE/WM emulates classic handhelds on Android and Aurora OS, with a touch-friendly launcher, saved virtual machines, networking, and an on-screen keypad. Based on [CERF](https://github.com/gweslab/cerf).
+ACE emulates classic handhelds on Android and Aurora OS, with a touch-friendly launcher, saved virtual machines, networking, Chinese UI text, and a camera scanner that types the decoded value into the guest. Based on [CE/WM](https://github.com/erhoof/cewm) and [CERF](https://github.com/gweslab/cerf).
 
-[**Download 1.4.0**](https://github.com/erhoof/cewm/releases/tag/cewm-release-1.4.0) · [Report a bug](https://github.com/erhoof/cewm/issues)
+Source for this fork is at [likecq/cewm](https://github.com/likecq/cewm). ROM images are not included.
 
 <p align="center">
   <img src="screenshots/android-wm614.jpg" width="30%" alt="Windows Mobile 6.1.4 running on Android with an extended display">
@@ -20,13 +20,14 @@ CE/WM emulates classic handhelds on Android and Aurora OS, with a touch-friendly
 - Keep a ROM's original width while extending the guest display to fill your phone. This is the default for new Device Emulator VMs.
 - Use Guest Additions for a shared folder, NAT networking, and display resizing. An optional HTTP proxy lets the host retrieve HTTPS pages for older guest browsers.
 - Use on-screen navigation buttons or the ASUS P525 T9 keypad.
-- Choose **English**, **Russian**, or **System default** in About. Russian system locales select Russian; other locales select English.
+- Choose **English**, **Russian**, **Chinese**, or **System default** in About. Russian and Chinese system locales select those languages; other locales select English.
+- On Android, open the camera scanner to decode a barcode or QR code and paste the whole value into the focused guest field, followed by Enter.
 
 Unicorn JIT is enabled by default for new Device Emulator VMs. Other device families use the interpreter; JIT is disabled for them. Existing VMs retain their saved CPU choice.
 
 ## Install on Android
 
-The APK targets **64-bit ARM devices running Android 8.0 or later**. Download `ru.erhoof.cewm-aarch64.apk` from [Releases](https://github.com/erhoof/cewm/releases), install it, and open CE/WM.
+The APK targets **64-bit ARM devices running Android 8.0 or later**. Build it from this repository, install it, and open ACE.
 
 On the first screen, tap **Install WM 6.1.4 QVGA**. The app downloads, verifies, unpacks, and creates the VM. Alternatively, use **Create VM** to import an image or browse the catalog. No ROM is bundled in the APK or this repository; image rights remain with their owners.
 
@@ -47,7 +48,7 @@ Use Linux, **JDK 17**, **Gradle 8.1.1**, Android SDK platform **34**, NDK **r27c
 Clone the project and the SDL2 dependency:
 
 ```sh
-git clone --recurse-submodules https://github.com/erhoof/cewm.git
+git clone --recurse-submodules https://github.com/likecq/cewm.git
 cd cewm
 mkdir -p ../android-ports
 git clone https://github.com/savegame/SDL.git ../android-ports/SDL
@@ -62,7 +63,7 @@ Build the patched Unicorn 2.1.4 dependency. Use a fresh checkout so the patches 
 
 ```sh
 git clone --branch 2.1.4 --depth 1 https://github.com/unicorn-engine/unicorn.git /tmp/cewm-unicorn
-# Run from the CE/WM repository root:
+# Run from the ACE repository root:
 git -C /tmp/cewm-unicorn apply "$PWD/app/engine/unicorn-fast.patch" "$PWD/app/engine/unicorn-cewm.patch"
 cmake -S /tmp/cewm-unicorn -B /tmp/cewm-unicorn-build -G Ninja   \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \

@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <cstring>
+#include <cctype>
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +41,8 @@
 #include "romdb.h"
 #include "rom_download.h"
 #include "catalog.h"
+#include "scan_wedge.h"
+#include "../host/scan_host.h"
 
 #ifdef CEWM_WAYLAND
 #include <SDL_syswm.h>
@@ -73,7 +76,7 @@ struct Settings {
     char board[24] = "devemu_wvga";  // Device Emulator board variant for the ROM (its LCD class); 5.0 is a QVGA build
     int fixed_h = 0;  // >0: the ROM wants exactly this guest height (6.5: 800, CE: 480): the picture is fitted and centred unless fill is on; the editor warns, nothing is locked
     bool radio = true;   // fake GSM modem (CAIF/AT on UART0): signal bars, operator, Phone app; needs a fresh boot
-    bool audio = false;  // guest audio out (off by default)
+    bool audio = true;  // guest audio out (on by default)
     bool proxy = false;  // host https-upgrading HTTP proxy at 10.0.2.2:18080 for the guest (needs Guest Additions)
     bool jit =
 #if defined(CEWM_HAVE_DYNARMIC) && !defined(CEWM_HAVE_UNICORN)
@@ -206,6 +209,15 @@ float g_dispW = 0, g_dispH = 0;                    // set each frame from ImGui
 std::atomic<bool> g_booting{false}, g_started{false};
 std::thread g_boot_thread;
 bool g_soft_reset = false;
+bool g_power_off = false;
+bool g_ime = false;  // Android system keyboard is mapped into the guest
+bool g_font_reset_pending = false;  // cold boot: font links apply only after the setup program has run and the guest resets
+bool g_font_reset_done = false;
+bool g_font_cover = false;  // hide the first desktop and the font reboot until the second desktop is up
+bool g_font_saw_blank = false;
+Uint32 g_font_log_at = 0;
+Uint32 g_font_cover_at = 0;
+Uint32 g_font_desk_at = 0;
 int g_gw = 0, g_gh = 0;                            // guest size the emulator was started with
 Uint32 g_start_ticks = 0;
 
@@ -302,6 +314,7 @@ std::string StateTail(const Settings& s) { return std::string(s.radio ? "-rad" :
 std::string StatePath(const std::string& key, int w, int h) {
     return StateDir() + "/" + key + "-" + std::to_string(w) + "x" + std::to_string(h) + StateTail(g_s);
 }
+std::string ReadyPath(int w, int h) { return StatePath("ready", w, h); }
 
 // The newest saved machine in `dir` for this key and these settings, if any.
 bool SavedSizeIn(const std::string& dir, const std::string& key, const Settings& s, int* w, int* h, bool prune = false) {
@@ -335,7 +348,8 @@ void DiscardStatesIn(const std::string& dir) {
     if (DIR* d = opendir(dir.c_str())) {
         while (dirent* e = readdir(d)) {
             const std::string f = e->d_name;
-            if (f.rfind("state-", 0) == 0 && f.size() > 4 && f.compare(f.size() - 4, 4, ".img") == 0) unlink((dir + "/" + f).c_str());
+            const bool saved = (f.rfind("state-", 0) == 0 || f.rfind("ready-", 0) == 0) && f.size() > 4 && f.compare(f.size() - 4, 4, ".img") == 0;
+            if (saved) unlink((dir + "/" + f).c_str());
         }
         closedir(d);
     }
@@ -347,6 +361,8 @@ int g_resize_w = 0, g_resize_h = 0;                    // resize still to be req
 int g_resize_watch_w = 0, g_resize_watch_h = 0;          // requested, the guest has not shown that size yet
 Uint32 g_resize_watch_at = 0;
 Uint32 g_resize_at = 0;
+
+bool IsFile(const std::string& p);
 
 void StartEmu() {
 #ifndef CEWM_ON_PHONE
@@ -363,7 +379,7 @@ void StartEmu() {
     g_resize_w = g_resize_h = 0;
     g_resize_at = 0;
     g_resize_watch_w = g_resize_watch_h = 0;
-    if (g_s.resume && SavedSize(key, &sw, &sh, true)) {
+    if (g_s.resume && (SavedSize(key, &sw, &sh, true) || SavedSize("ready", &sw, &sh))) {
         g_gw = sw; g_gh = sh;
         if (g_s.ga && (sw != dw || sh != dh)) { g_resize_w = dw; g_resize_h = dh; }
     } else {
@@ -376,7 +392,18 @@ void StartEmu() {
     const int w = g_gw, h = g_gh;
     // Parsing the ROM and bringing up the board takes a moment; keep the UI alive meanwhile.
     const std::string state = StatePath(key, w, h);
-    const bool resume = g_s.resume;
+    const std::string ready = ReadyPath(w, h);
+    const bool resume_session = g_s.resume && IsFile(state);
+    const bool resume_ready = !resume_session && g_s.resume && IsFile(ready);
+    const bool resume = resume_session || resume_ready;
+    const std::string boot_state = resume_ready ? ready : state;
+    g_font_reset_done = false;
+    g_font_log_at = 0;
+    g_font_desk_at = 0;
+    g_font_saw_blank = false;
+    g_font_reset_pending = !resume;
+    g_font_cover = g_font_reset_pending;
+    g_font_cover_at = SDL_GetTicks();
     if (g_s.radio) setenv("CEWM_FAKEMODEM", "1", 1); else unsetenv("CEWM_FAKEMODEM");
     setenv("CEWM_AUDIO", g_s.audio ? "1" : "0", 1);
     if (g_s.proxy && g_s.ga) setenv("CEWM_PROXY", "1", 1); else unsetenv("CEWM_PROXY");
@@ -402,17 +429,28 @@ void StartEmu() {
         const std::string d = g_s.share_dl ? dl : g_vm.empty() ? Home() + "/Documents/CEWM/shared" : VmDir(g_vm) + "/Storage";
         MkdirP(d);
         cewm::Host().share_dir = d;
+        if (g_font_reset_pending) remove((d + "/PDA/setup.log").c_str());
+        remove((d + "/PDA/ime.flag").c_str());
+        remove((d + "/PDA/ime.u16").c_str());
+        remove((d + "/PDA/scan.flag").c_str());
+        remove((d + "/PDA/scan.u16").c_str());
+        cewm::ImeSetShare(d);
     }
-    fprintf(stderr, "start: guest %dx%d display %.0fx%.0f rot %d board %s ga %d resume %d state %s\n", w, h, g_dispW, g_dispH, g_s.rot, g_s.board, (int)g_s.ga, (int)resume, state.c_str());
-    g_boot_thread = std::thread([rom, w, h, state, resume] { cewm::EmuStart(rom, w, h, state, resume); g_booting = false; });
+    fprintf(stderr, "start: guest %dx%d display %.0fx%.0f rot %d board %s ga %d resume %d state %s\n", w, h, g_dispW, g_dispH, g_s.rot, g_s.board, (int)g_s.ga, (int)resume, boot_state.c_str());
+    g_boot_thread = std::thread([rom, w, h, boot_state, state, resume, resume_ready] {
+        cewm::EmuStart(rom, w, h, boot_state, resume);
+        if (resume_ready) cewm::Host().state_path = state;  // later saves are the session, not the ready image
+        g_booting = false;
+    });
 }
 
 // `booted`: the guest has put up a frame, so its state is worth keeping.
-void StopEmu(bool booted) {
+// `save`: false for a full power-off, which must not leave a resumable machine.
+void StopEmu(bool booted, bool save = true) {
     if (!g_started) return;
     if (g_boot_thread.joinable()) g_boot_thread.join();
     ReleaseP525Key();
-    cewm::EmuStop(g_s.resume && booted);
+    cewm::EmuStop(save && g_s.resume && booted);
     g_started = false;
 }
 
@@ -889,7 +927,7 @@ void DrawCatalog(float w, float h) {
     const float fs = ES();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {fs * 1.0f, fs * 0.6f});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {fs * 0.5f, fs * 0.6f});
-    const char* title = g_cat_group < 0 ? cewm::L("Скачать ROM", "Download ROM") : kGroups[g_cat_group];
+    const char* title = g_cat_group < 0 ? cewm::L("Скачать ROM", "Download ROM") : cewm::Ui(kGroups[g_cat_group]);
     ImGui::SetCursorPos({(w - ImGui::CalcTextSize(title).x) * 0.5f, fs * 0.8f});
     ImGui::TextUnformatted(title);
     const cewm::romdl::State st = cewm::romdl::Get();
@@ -930,7 +968,7 @@ void DrawCatalog(float w, float h) {
         if (g_cat_group < 0) {  // device types
             int n = 0;
             for (const CatalogItem& c : kCatalog) n += c.group == i;
-            snprintf(l1, sizeof l1, "%s", kGroups[i]);
+            snprintf(l1, sizeof l1, "%s", cewm::Ui(kGroups[i]));
             snprintf(l2, sizeof l2, cewm::L("Образов: %d", "Images: %d"), n);
         } else {
             if (kCatalog[i].group != g_cat_group) continue;
@@ -1022,11 +1060,11 @@ void DrawVmList() {
         const float bw = a.x * 0.7f, bh = fs * 3.f;
         const float lh = ImGui::GetTextLineHeightWithSpacing(), text_h = lh * 9;  // room for the note above the button
         ImGui::SetCursorPosY((a.y - bh - text_h) / 2);
-        CenteredWrapped(cewm::L("Виртуальных машин пока нет.\n \nСкачайте образ Windows Mobile или Windows CE (файл .bin или .nb0, например из установщика Microsoft Device Emulator в формате .msi), нажмите \"Создать ВМ\" и выберите его, или загрузите из онлайн-каталога.", "No virtual machines yet.\n \nDownload a Windows Mobile or Windows CE image (a .bin or .nb0 file, for example from a Microsoft Device Emulator .msi installer), then tap \"Create VM\" and select it, or download one from the online catalog."), a.x * 0.9f);
+        CenteredWrapped(cewm::L("Виртуальных машин пока нет.\n \nСкачайте образ Windows Mobile или Windows CE (файл .bin или .nb0, например из установщика Microsoft Device Emulator в формате .msi), нажмите \"Создать ВМ\" и выберите его, или загрузите из онлайн-каталога.", "No virtual machines yet.\n \nDownload a Windows Mobile or Windows CE image (a .bin or .nb0 file, for example from a Microsoft Device Emulator .msi installer), then tap \"Create VM\" and select it, or download one from the online catalog.", "还没有虚拟机。\n \n可下载 Windows Mobile / Windows CE 镜像后创建虚拟机，或从在线目录安装。内置 Windows CE 6 与 PDA 会在首次启动时自动准备。"), a.x * 0.9f);
         ImGui::SetCursorPos({(a.x - bw) / 2, (a.y - bh) / 2 + text_h / 2});
-        if (Tap(ImGui::Button(cewm::L("Создать ВМ", "Create VM"), {bw, bh}))) OpenEditor(-1);
+        if (Tap(ImGui::Button(cewm::L("Создать ВМ", "Create VM", "创建虚拟机"), {bw, bh}))) OpenEditor(-1);
         ImGui::SetCursorPosX((a.x - bw) / 2);
-        if (Tap(ImGui::Button(cewm::L("Установить WM 6.1.4 QVGA", "Install WM 6.1.4 QVGA"), {bw, bh}))) {
+        if (Tap(ImGui::Button(cewm::L("Установить WM 6.1.4 QVGA", "Install WM 6.1.4 QVGA", "安装 WM 6.1.4 QVGA"), {bw, bh}))) {
             OpenEditor(-1);
             g_quick_install = true;
             g_cat_group = 0;
@@ -1046,7 +1084,7 @@ void DrawVmList() {
         const VmEntry& v = g_vms[i];
         ImGui::PushID(i);
         ImGui::TextUnformatted(v.name.c_str());
-        if (Tap(ImGui::Button(cewm::L("Настройки", "Settings"), {bw, 0}))) edit = i;
+        if (Tap(ImGui::Button(cewm::L("Настройки", "Settings", "设置"), {bw, 0}))) edit = i;
         ImGui::SameLine();
         const bool p525 = !strcmp(v.s.board, "asus_mypal_p525");
         ImGui::BeginDisabled(!v.snap && !p525);
@@ -1057,7 +1095,7 @@ void DrawVmList() {
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!IsFile(v.s.rom));
-        if (Tap(ImGui::Button(cewm::L("Запуск", "Start"), {bw, 0}))) run = i;
+        if (Tap(ImGui::Button(cewm::L("Запуск", "Start", "启动"), {bw, 0}))) run = i;
         ImGui::EndDisabled();
         if (cewm::DeviceEmulator(v.s.board)) {
             ImGui::BeginDisabled(!v.snap || !IsFile(v.s.rom));
@@ -1082,11 +1120,11 @@ bool Dropdown(const char* id, const char* preview);
 bool DropItem(const char* label, bool sel, const char* tag);
 
 void DrawAbout() {
-    ImGui::TextUnformatted(cewm::L("Язык", "Language"));
-    const char* languages[] = {cewm::L("Системный", "System default"), "English", "Русский"};
+    ImGui::TextUnformatted(cewm::L("Язык", "Language", "语言"));
+    const char* languages[] = {cewm::L("Системный", "System default", "跟随系统"), "English", "Русский", "中文"};
     ImGui::SetNextItemWidth(-1);
     if (Dropdown("##language", languages[cewm::language.load()])) {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             if (!DropItem(languages[i], cewm::language == i, nullptr)) continue;
             cewm::language = i;
             if (FILE* f = fopen((ConfDir() + "/language").c_str(), "w")) { fprintf(f, "%d\n", i); fclose(f); }
@@ -1097,7 +1135,7 @@ void DrawAbout() {
     if (ImGui::Button(cewm::L("Телефон / звонки WM", "Phone / WM calls"), {-1, 0})) cewm::AndroidRil("setup");
 #endif
     ImGui::TextWrapped(
-        "%s", cewm::L("CE/WM - эмулятор Windows Mobile и Windows CE для ОС Аврора.\n\nАвтор: Павел Бибиченко (@erhoof)\nTelegram: t.me/erhoof\nВерсия 1.4.0\n\nОснова: CERF / libCerfEngine (MIT), Unicorn (GPLv2), dynarmic, libslirp, Dear ImGui (MIT) и SDL2 (zlib).\n\nСпасибо @sashikknox за шаблон интерфейса на ImGui.\n\nОбразы ROM в комплект не входят, используйте свои. Виртуальные машины лежат в Documents/CEWM.", "CE/WM - Windows Mobile and Windows CE emulator for Android and Aurora OS.\n\nAuthor: Pavel Bibichenko (@erhoof)\nTelegram: t.me/erhoof\nVersion 1.4.0\n\nBased on: CERF / libCerfEngine (MIT), Unicorn (GPLv2), dynarmic, libslirp, Dear ImGui (MIT) and SDL2 (zlib).\n\nThanks to @sashikknox for the ImGui interface template.\n\nROM images are not included; use your own. Virtual machines are stored in Documents/CEWM."));
+        "%s", cewm::L("ACE - эмулятор Windows Mobile и Windows CE для ОС Аврора.\n\nBy like\n四川酷赛科技有限公司\n\nАвтор: Павел Бибиченко (@erhoof)\nTelegram: t.me/erhoof\nВерсия 1.4.1\n\nОснова: CERF / libCerfEngine (MIT), Unicorn (GPLv2), dynarmic, libslirp, Dear ImGui (MIT) и SDL2 (zlib).\n\nСпасибо @sashikknox за шаблон интерфейса на ImGui.\n\nОбразы ROM в комплект не входят, используйте свои. Виртуальные машины лежат в Documents/CEWM.", "ACE - Windows Mobile and Windows CE emulator for Android and Aurora OS.\n\nBy like\n四川酷赛科技有限公司\n\nAuthor: Pavel Bibichenko (@erhoof)\nTelegram: t.me/erhoof\nVersion 1.4.1\n\nBased on: CERF / libCerfEngine (MIT), Unicorn (GPLv2), dynarmic, libslirp, Dear ImGui (MIT) and SDL2 (zlib).\n\nThanks to @sashikknox for the ImGui interface template.\n\nROM images are not included; use your own. Virtual machines are stored in Documents/CEWM.", "ACE - 在 Android 上运行的 Windows Mobile / Windows CE 环境。\n\nBy like\n四川酷赛科技有限公司\n\n本机构建包含 Windows CE 6、中文字库与 IMS PDA。启动虚拟机后，桌面和程序菜单会出现 PDA 快捷方式。扫码按钮用手机摄像头识别条码，并以键盘方式送入 PDA，最后发送回车。\n\n虚拟机保存在 Documents/CEWM。"));
 }
 
 // Dropdowns: the popup is exactly as wide as the box and its rows span it edge to edge.
@@ -1161,10 +1199,10 @@ void DrawEditGeneral() {
     for (const Model& m : kModels)
         if (!de && !strcmp(m.board, g_ed.board)) cur = m.label;
     ImGui::SetNextItemWidth(-1);
-    if (Dropdown("##model", cur)) {
+    if (Dropdown("##model", cewm::Ui(cur))) {
         for (const Model& m : kModels) {
             const bool sel = m.label == cur;
-            if (!DropItem(m.label, sel, m.w ? nullptr : cewm::L("Рекомендуется", "Recommended")) || sel) continue;
+            if (!DropItem(cewm::Ui(m.label), sel, m.w ? nullptr : cewm::L("Рекомендуется", "Recommended")) || sel) continue;
             if (m.w) {  // a real device: its own board and screen, Guest Additions on, native size
                 if (g_ed_orig.empty()) g_ed.orig_res = true;
                 snprintf(g_ed.board, sizeof g_ed.board, "%s", m.board);
@@ -1334,11 +1372,11 @@ void DrawLauncher(float w, float h) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {fs * 1.0f, fs * 0.6f});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {fs * 0.5f, fs * 0.6f});
     const bool edit = g_view == View::Edit;
-    const char* title = edit ? (g_ed_orig.empty() ? cewm::L("Создание ВМ", "Create VM") : cewm::L("Изменение ВМ", "Edit VM")) : "CE/WM";
+    const char* title = edit ? (g_ed_orig.empty() ? cewm::L("Создание ВМ", "Create VM", "创建虚拟机") : cewm::L("Изменение ВМ", "Edit VM", "编辑虚拟机")) : "ACE";
     ImGui::SetCursorPos({(w - ImGui::CalcTextSize(title).x) * 0.5f, fs * 0.8f});
     ImGui::TextUnformatted(title);
-    const char* const kListTabs[] = {cewm::L("ВМ", "VMs"), cewm::L("О программе", "About")};
-    const char* const kEditTabs[] = {cewm::L("Общие", "General"), cewm::L("Функции", "Features"), cewm::L("Экран", "Display")};
+    const char* const kListTabs[] = {cewm::L("ВМ", "VMs", "虚拟机"), cewm::L("О программе", "About", "关于")};
+    const char* const kEditTabs[] = {cewm::L("Общие", "General", "常规"), cewm::L("Функции", "Features", "功能"), cewm::L("Экран", "Display", "屏幕")};
     if (edit) DrawTabs(kEditTabs, 3, &g_ed_tab);
     else DrawTabs(kListTabs, 2, &g_tab);
     ImGui::Spacing();
@@ -1411,6 +1449,7 @@ struct Guest {
     std::vector<uint32_t> fb;
     Uint32 last_grab = 0;
     bool have_frame = false;
+    bool blank = true;
     void Alloc(int nw, int nh) {
         w = nw; h = nh;
         fb.assign(w * h, 0xff000000);
@@ -1449,6 +1488,9 @@ struct Guest {
         glBindTexture(GL_TEXTURE_2D, tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, fb.data());
         have_frame = true;
+        int lit = 0;
+        for (uint32_t p : fb) if ((p & 0x00F8F8F8u) != 0) lit++;
+        blank = lit < w * h / 20;
     }
 } g_guest;
 
@@ -1631,11 +1673,34 @@ void RotatePoint(Sint32& x, Sint32& y, int rot) {
 }
 
 void LeaveEmu() {
+    g_ime = false;
+    if (SDL_IsTextInputActive()) SDL_StopTextInput();
     StopEmu(g_guest.have_frame);
     g_guest.have_frame = false;
     g_mode = Mode::Launcher;
     g_vm.clear();
     ScanVms();
+}
+
+// Power button: stop CE. Keep the ready image so the next start skips the font cold boot.
+void PowerOffEmu() {
+    g_ime = false;
+    if (SDL_IsTextInputActive()) SDL_StopTextInput();
+    const std::string dir = StateDir();
+    StopEmu(g_guest.have_frame, false);
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            const std::string f = e->d_name;
+            if (f.rfind("state-", 0) == 0 && f.size() > 4 && f.compare(f.size() - 4, 4, ".img") == 0)
+                unlink((dir + "/" + f).c_str());
+        }
+        closedir(d);
+    }
+    g_guest.have_frame = false;
+    g_mode = Mode::Launcher;
+    g_vm.clear();
+    ScanVms();
+    fprintf(stderr, "power: CE shut down\n");
 }
 
 void DrawEmu(float W, float H) {
@@ -1670,14 +1735,20 @@ void DrawEmu(float W, float H) {
         ImGui::GetWindowDrawList()->AddRectFilled({img_pos.x - L.pad, img_pos.y - L.pad}, {img_pos.x + iw + L.pad, bottom}, IM_COL32(48, 50, 54, 255), 5.f);
     }
     ImGui::SetCursorPos(img_pos);
-    ImGui::Image((ImTextureID)(intptr_t)(g_scaler.tex ? g_scaler.tex : g_guest.tex), {iw, ih});
+    if (g_font_cover) {
+        ImGui::Dummy({iw, ih});
+        ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), IM_COL32(0, 0, 0, 255));
+    } else {
+        ImGui::Image((ImTextureID)(intptr_t)(g_scaler.tex ? g_scaler.tex : g_guest.tex), {iw, ih});
+    }
 
     // Pointer -> stylus, in guest pixels. A press that starts on the image keeps tracking until release.
     {
         ImGuiIO& io = ImGui::GetIO();
         const ImVec2 o = ImGui::GetItemRectMin();
         static bool tracking = false;
-        if (io.MouseClicked[0] && ImGui::IsItemHovered()) tracking = true;
+        if (!g_font_cover && io.MouseClicked[0] && ImGui::IsItemHovered()) tracking = true;
+        if (g_font_cover) tracking = false;
         if (tracking) {
             const int gx = std::clamp((int)((io.MousePos.x - o.x) / n), 0, g_guest.w - 1);
             const int gy = std::clamp((int)((io.MousePos.y - o.y) / n), 0, g_guest.h - 1);
@@ -1689,11 +1760,11 @@ void DrawEmu(float W, float H) {
     // The guest is switching to another resolution (the saved machine was made at a different size): say so until the new size shows up.
     if (g_resize_watch_w > 0 && ((g_guest.w == g_resize_watch_w && g_guest.h == g_resize_watch_h) || SDL_GetTicks() - g_resize_watch_at > 30000)) g_resize_watch_w = 0;
     const bool resizing = g_resize_w > 0 || g_resize_watch_w > 0;
-    if (g_booting || !g_guest.have_frame || resizing) {
+    if (g_booting || !g_guest.have_frame || resizing || g_font_cover) {
         // Centred in the picture: title, the resolution note if any, an empty line, then the elapsed time.
         char t[24];
         snprintf(t, sizeof t, cewm::L("%uс", "%us"), (SDL_GetTicks() - g_start_ticks) / 1000);
-        std::vector<const char*> lines = {g_booting ? cewm::L("Запуск...", "Starting...") : g_guest.have_frame ? cewm::L("Запуск...", "Starting...") : cewm::L("Загрузка Windows...", "Booting Windows...")};
+        std::vector<const char*> lines = {g_booting ? cewm::L("Запуск...", "Starting...", "正在启动...") : g_guest.have_frame ? cewm::L("Запуск...", "Starting...", "正在启动...") : cewm::L("Загрузка Windows...", "Booting Windows...", "正在启动 Windows...")};
         if (resizing) lines.push_back(cewm::L("Смена разрешения займет некоторое время", "Changing resolution may take a while"));
         lines.push_back("");
         lines.push_back(t);
@@ -1713,10 +1784,11 @@ void DrawEmu(float W, float H) {
     if (g_s.p525_keypad) {
         DrawP525Keypad(kx, y_btn, kw, bar, g_s.p525_keybg);
     } else if (Soft()) {
-        // HTC HD2 order. Windows virtual keys of the devemu keyboard: F3 (Call), RWIN (Home, untested), LWIN (Start), ESC (Back), F4 (End).
-        enum Icon { Call, Home, Start, Back, End, Esc, Enter };
+        // Left and right were phone keys. They now restart and power off this emulator.
+        // Start and Back stay guest keys. Home is unused.
+        enum Icon { Restart, Home, Start, Back, Power, Esc, Enter };
         struct Key { const char* label; uint8_t vk; Icon icon; } keys[] = {
-            {"Call", 0x72, Call}, {"Home", 0x5C, Home}, {"Start", 0x5B, Start}, {"Back", 0x1B, Back}, {"End", 0x73, End}};
+            {"Restart", 0, Restart}, {"Home", 0, Home}, {"Start", 0x5B, Start}, {"Back", 0x1B, Back}, {"Power", 0, Power}};
         int kN = 5;
         if (!strcmp(g_s.board, "jornada_720") || !strcmp(g_s.board, "simpad_sl4")) {  // devices with no phone keys: Start, Esc and Enter (the calibration screen needs them)
             keys[0] = {"Start", 0x5B, Start}; keys[1] = {"Esc", 0x1B, Esc}; keys[2] = {"Enter", 0x0D, Enter};
@@ -1730,9 +1802,17 @@ void DrawEmu(float W, float H) {
             const ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::InvisibleButton(keys[i].label, {bw, bar});
             const bool act = ImGui::IsItemActive();
-            if (act && held != i) { held = i; cewm::EmuKey(keys[i].vk, false); cewm::HapticTick(); }
-            else if (!act && held == i) {
-                held = -1; cewm::EmuKey(keys[i].vk, true); }
+            const bool host_btn = keys[i].icon == Restart || keys[i].icon == Home || keys[i].icon == Power;
+            if (act && held != i) {
+                held = i;
+                cewm::HapticTick();
+                if (!host_btn) cewm::EmuKey(keys[i].vk, false);
+            } else if (!act && held == i) {
+                held = -1;
+                if (!host_btn) cewm::EmuKey(keys[i].vk, true);
+                else if (keys[i].icon == Restart) g_soft_reset = true;
+                else if (keys[i].icon == Power) g_power_off = true;  // full CE shutdown, handled in the main loop
+            }
             // Bare icons on the black: no button chrome, a thin line between neighbours.
             const ImVec2 c = {p.x + bw / 2, p.y + bar / 2 + g_s.btn_dy};
             const float r = std::min(bw, bar) * 0.21f, t = std::max(2.f, r * 0.22f);
@@ -1778,20 +1858,354 @@ void DrawEmu(float W, float H) {
                 dl->AddLine({c.x - r, c.y}, {c.x - r * 0.1f, c.y - r * 0.9f}, white, t);
                 dl->AddLine({c.x - r, c.y}, {c.x - r * 0.1f, c.y + r * 0.9f}, white, t);
                 break;
-            default: {  // handset: a thick arc with round ends; green to answer, red (flatter) to hang up
-                const bool call = keys[i].icon == Call;
-                const ImU32 col = call ? IM_COL32(60, 200, 80, a) : IM_COL32(230, 60, 50, a);
-                const float a0 = 3.14159f * (call ? 0.95f : 1.2f), a1 = a0 + 3.14159f * 0.6f;
-                const ImVec2 cc = {c.x, c.y + (call ? r * 0.7f : r * 0.85f)};  // the arc's own box sits above its centre, so push it down to centre the glyph
-                dl->PathArcTo(cc, r * 1.2f, a0, a1, 24);
-                dl->PathStroke(col, 0, r * 0.5f);
-                for (float ang : {a0, a1}) dl->AddCircleFilled({cc.x + cosf(ang) * r * 1.2f, cc.y + sinf(ang) * r * 1.2f}, r * 0.3f, col);
+            case Restart: {  // circular arrow
+                const ImU32 col = IM_COL32(80, 200, 120, a);
+                dl->PathArcTo(c, r * 0.85f, 0.6f, 5.4f, 20);
+                dl->PathStroke(col, 0, t);
+                const ImVec2 tip = {c.x + cosf(0.6f) * r * 0.85f, c.y + sinf(0.6f) * r * 0.85f};
+                dl->AddTriangleFilled(tip, {tip.x - r * 0.45f, tip.y - r * 0.15f}, {tip.x - r * 0.1f, tip.y + r * 0.45f}, col);
+                break;
             }
+            case Power: {  // power symbol
+                const ImU32 col = IM_COL32(230, 70, 60, a);
+                dl->PathArcTo(c, r * 0.85f, -1.2f, 3.14159f + 1.2f, 22);
+                dl->PathStroke(col, 0, t);
+                dl->AddLine({c.x, c.y - r * 1.05f}, {c.x, c.y - r * 0.15f}, col, t);
+                break;
+            }
+            default:
+                break;
             }
         }
     }
+    // Host camera scan: decode on Android, then paste the text into the focused PDA field.
+    {
+        // Current scan size is 2/3 of the doubled button. Enter sits under it at half that size.
+        const float sbw = std::min(W - ES() * 2.f, std::max(ES() * 7.2f, 188.f) * 2.f * (2.f / 3.f));
+        const float sbh = std::max(ES() * 3.4f, 84.f) * 2.f * (2.f / 3.f);
+        const float ebw = sbw * 0.5f, ebh = sbh * 0.5f;
+        const float gap = std::max(ES() * 0.7f, 16.f);
+        float scan_y = H * 0.72f - sbh * 0.5f;
+        if (Soft()) scan_y = std::min(scan_y, y_btn - sbh - gap - ebh - ES());
+        scan_y = std::max(scan_y, ES());
+        ImGui::SetCursorPos({(W - sbw) * 0.5f, scan_y});
+        ImGui::SetWindowFontScale(1.35f);
+        if (Tap(ImGui::Button(cewm::L("Скан", "Scan", "扫码"), {sbw, sbh}))) { cewm::ScanHold(12000); cewm::ScanOpen(); }
+        ImGui::SetCursorPos({(W - ebw) * 0.5f, scan_y + sbh + gap});
+        ImGui::SetWindowFontScale(1.15f);
+        if (Tap(ImGui::Button(cewm::L("Ввод", "Enter", "回车"), {ebw, ebh}))) {
+            cewm::ScanHold(8000);
+            cewm::ImeKey(0x0D);
+        }
+        const float ibw = std::max(ES() * 4.2f, 96.f), ibh = std::max(ES() * 2.2f, 52.f);
+        ImGui::SetWindowFontScale(1.f);
+        ImGui::SetCursorPos({W - ibw - ES(), ES() * 0.6f});
+        if (Tap(ImGui::Button(g_ime ? cewm::L("Скрыть", "Hide keyboard", "收起键盘") : cewm::L("Ввод", "Input", "输入"), {ibw, ibh}))) {
+            g_ime = !g_ime;
+            if (g_ime) SDL_StartTextInput();
+            else SDL_StopTextInput();
+        }
+        const char* st = cewm::ScanStatus();
+        if (st && st[0]) {
+            ImGui::SetCursorPos({ES(), ES() * 0.8f});
+            ImGui::TextColored({0.6f, 1.f, 0.6f, 1}, "%s %s", cewm::L("Скан:", "Scan:", "已扫码:"), st);
+        }
+    }
+
     ImGui::End();
     ImGui::PopStyleVar(2);
+}
+
+#ifdef __ANDROID__
+bool CopyRWops(SDL_RWops* in, const std::string& dst) {
+    MkdirP(dst.substr(0, dst.rfind('/')));
+    const std::string tmp = dst + ".part";
+    FILE* out = fopen(tmp.c_str(), "wb");
+    if (!out) return false;
+    char buf[1 << 16];
+    bool ok = true;
+    for (;;) {
+        const size_t n = SDL_RWread(in, buf, 1, sizeof buf);
+        if (n == 0) break;
+        if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+    }
+    ok = fclose(out) == 0 && ok;
+    if (!ok) { unlink(tmp.c_str()); return false; }
+    unlink(dst.c_str());
+    return rename(tmp.c_str(), dst.c_str()) == 0;
+}
+
+bool CopyAsset(const char* asset, const std::string& dst) {
+    SDL_RWops* in = SDL_RWFromFile(asset, "rb");
+    if (!in) return false;
+    const bool ok = CopyRWops(in, dst);
+    SDL_RWclose(in);
+    return ok;
+}
+
+bool SameSize(const std::string& a, const std::string& b) {
+    struct stat sa, sb;
+    return stat(a.c_str(), &sa) == 0 && stat(b.c_str(), &sb) == 0 && sa.st_size == sb.st_size && sa.st_size > 0;
+}
+
+// Unpack the bundled CE 6 image, Chinese font and IMS PDA, then create or refresh the default VM.
+void PrepareBundledPda() {
+    SDL_RWops* list = SDL_RWFromFile("bundle.lst", "rb");
+    if (!list) return;
+    size_t n = 0;
+    char* txt = (char*)SDL_LoadFile_RW(list, &n, 1);
+    if (!txt) return;
+    const std::string bundle = Home() + "/bundle";
+    MkdirP(bundle);
+    std::vector<std::string> files;
+    for (char* f = strtok(txt, "\n"); f; f = strtok(nullptr, "\n")) {
+        std::string rel = f;
+        while (!rel.empty() && (rel.back() == '\r' || rel.back() == ' ')) rel.pop_back();
+        if (rel.empty()) continue;
+        files.push_back(rel);
+        const std::string dst = bundle + "/" + rel;
+        const std::string asset = std::string("bundle/") + rel;
+        if (!IsFile(dst) || rel == "pda/pda_setup.exe" || rel == "pda/ime_bridge.exe") CopyAsset(asset.c_str(), dst);
+        else {
+            SDL_RWops* in = SDL_RWFromFile(asset.c_str(), "rb");
+            if (in) {
+                const Sint64 sz = SDL_RWsize(in);
+                SDL_RWclose(in);
+                struct stat st;
+                if (sz > 0 && (stat(dst.c_str(), &st) != 0 || st.st_size != sz)) CopyAsset(asset.c_str(), dst);
+            }
+        }
+    }
+    SDL_free(txt);
+
+    const std::string rom_src = bundle + "/ce6_xp.bin";
+    if (!IsFile(rom_src)) { fprintf(stderr, "bundle: missing CE6 ROM\n"); return; }
+    const char* names[] = {"CE6 PDA", "WM6 PDA"};
+    for (const char* raw_name : names) {
+        const std::string name = raw_name;
+        if (name == "WM6 PDA" && !Exists(PrefPath(name)) && !Exists(VmDir(name))) continue;
+        const std::string dir = VmDir(name);
+        MkdirP(dir);
+        const std::string rom_dst = dir + "/ce6_xp.bin";
+        const bool rom_changed = !SameSize(rom_src, rom_dst);
+        if (rom_changed && !CopyFile(rom_src, rom_dst)) {
+            fprintf(stderr, "bundle: could not copy ROM\n");
+            return;
+        }
+        const std::string pda_dst = dir + "/Storage/PDA";
+        MkdirP(pda_dst);
+        for (const std::string& rel : files) {
+            if (rel.compare(0, 4, "pda/") != 0) continue;
+            const std::string src = bundle + "/" + rel;
+            const std::string dst = dir + "/Storage/PDA/" + rel.substr(4);
+            MkdirP(dst.substr(0, dst.rfind('/')));
+            if (!SameSize(src, dst) || rel == "pda/pda_setup.exe" || rel == "pda/ime_bridge.exe") CopyFile(src, dst);
+        }
+        Settings s;
+        if (Exists(PrefPath(name))) ReadPref(PrefPath(name), dir, s);
+        const bool need_pref = !Exists(PrefPath(name)) || rom_changed || rom_dst != s.rom || s.fixed_w != 240 || strcmp(s.board, "devemu") != 0;
+        if (need_pref) {
+            s.ga = true;
+            s.orig_res = true;
+            s.fill = false;
+            s.keep_w = true;
+            s.fixed_w = 240;
+            s.orig_h = 320;
+            s.fixed_h = 0;
+            s.share_dl = false;
+            s.resume = true;
+            s.audio = true;
+            snprintf(s.board, sizeof s.board, "devemu");
+            snprintf(s.rom, sizeof s.rom, "%s", rom_dst.c_str());
+            if (g_dispW > 0) { s.dev_w = (int)g_dispW; s.dev_h = (int)g_dispH; }
+            WritePref(PrefPath(name), s);
+            DiscardStatesIn(dir);
+            fprintf(stderr, "bundle: ready VM %s\n", name.c_str());
+        }
+#ifdef CEWM_HAVE_UNICORN
+        // The interpreter is too slow for the PDA. Turn Unicorn on once; a later manual uncheck stays off.
+        const std::string uni = dir + "/unicorn.migrated";
+        if (!Exists(uni)) {
+            s.unicorn = true;
+            s.jit = false;
+            WritePref(PrefPath(name), s);
+            DiscardStatesIn(dir);
+            FILE* mf = fopen(uni.c_str(), "wb");
+            if (mf) { fputc('1', mf); fclose(mf); }
+            fprintf(stderr, "bundle: unicorn enabled for %s\n", name.c_str());
+        }
+#endif
+        // Older bundled prefs were saved with sound off. Turn it on once; a later uncheck stays off.
+        const std::string aud = dir + "/audio.migrated";
+        if (Exists(PrefPath(name)) && !Exists(aud)) {
+            ReadPref(PrefPath(name), dir, s);
+            s.audio = true;
+            WritePref(PrefPath(name), s);
+            FILE* mf = fopen(aud.c_str(), "wb");
+            if (mf) { fputc('1', mf); fclose(mf); }
+            fprintf(stderr, "bundle: sound enabled for %s\n", name.c_str());
+        }
+    }
+}
+#endif
+
+// stb_truetype can rasterize glyf or classic CFF faces. CFF2-only faces (common on newer Android) fail atlas Build.
+static uint16_t FontBe16(const unsigned char* p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static uint32_t FontBe32(const unsigned char* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static bool FontReadAt(FILE* f, long off, void* dst, size_t n) {
+    if (off < 0 || fseek(f, off, SEEK_SET) != 0) return false;
+    return fread(dst, 1, n, f) == n;
+}
+static bool FontTable(FILE* f, uint32_t face_off, uint32_t file_size, const char tag[4], uint32_t* out_off, uint32_t* out_len) {
+    unsigned char hdr[12];
+    if (face_off + 12 > file_size || !FontReadAt(f, (long)face_off, hdr, 12)) return false;
+    const uint16_t n = FontBe16(hdr + 4);
+    if (n == 0 || n > 256 || face_off + 12u + (uint32_t)n * 16u > file_size) return false;
+    unsigned char rec[16];
+    for (uint16_t i = 0; i < n; ++i) {
+        if (!FontReadAt(f, (long)(face_off + 12u + (uint32_t)i * 16u), rec, 16)) return false;
+        if (std::memcmp(rec, tag, 4) != 0) continue;
+        const uint32_t off = FontBe32(rec + 8), len = FontBe32(rec + 12);
+        if (off > file_size || len > file_size - off) return false;
+        *out_off = off;
+        *out_len = len;
+        return true;
+    }
+    return false;
+}
+static bool FontCmapHas(FILE* f, uint32_t cmap_off, uint32_t cmap_len, uint32_t cp) {
+    if (cmap_len < 4 || cmap_len > 8u * 1024u * 1024u) return false;
+    std::vector<unsigned char> cmap(cmap_len);
+    if (!FontReadAt(f, (long)cmap_off, cmap.data(), cmap.size())) return false;
+    const uint16_t nenc = FontBe16(cmap.data() + 2);
+    if (4u + (uint32_t)nenc * 8u > cmap_len) return false;
+    for (uint16_t i = 0; i < nenc; ++i) {
+        const uint32_t sub = FontBe32(cmap.data() + 4 + i * 8 + 4);
+        if (sub + 2 > cmap_len) continue;
+        const uint16_t fmt = FontBe16(cmap.data() + sub);
+        if (fmt == 0 && sub + 6 + 256 <= cmap_len && cp < 256) {
+            if (cmap[sub + 6 + cp]) return true;
+        } else if (fmt == 4 && sub + 14 <= cmap_len) {
+            const uint16_t segs = (uint16_t)(FontBe16(cmap.data() + sub + 6) / 2);
+            const uint32_t end0 = sub + 14;
+            const uint32_t start0 = end0 + (uint32_t)segs * 2u + 2u;
+            const uint32_t delta0 = start0 + (uint32_t)segs * 2u;
+            const uint32_t range0 = delta0 + (uint32_t)segs * 2u;
+            if (!segs || range0 + (uint32_t)segs * 2u > cmap_len) continue;
+            for (uint16_t s = 0; s < segs; ++s) {
+                const uint16_t end = FontBe16(cmap.data() + end0 + s * 2);
+                const uint16_t start = FontBe16(cmap.data() + start0 + s * 2);
+                if (cp < start || cp > end) continue;
+                const uint16_t delta = FontBe16(cmap.data() + delta0 + s * 2);
+                const uint16_t range = FontBe16(cmap.data() + range0 + s * 2);
+                uint16_t glyph = 0;
+                if (range == 0) glyph = (uint16_t)(cp + delta);
+                else {
+                    const uint32_t at = range0 + s * 2u + range + (cp - start) * 2u;
+                    if (at + 2 > cmap_len) break;
+                    glyph = FontBe16(cmap.data() + at);
+                    if (glyph) glyph = (uint16_t)(glyph + delta);
+                }
+                if (glyph) return true;
+                break;
+            }
+        } else if (fmt == 12 && sub + 16 <= cmap_len) {
+            const uint32_t groups = FontBe32(cmap.data() + sub + 12);
+            if (groups > 100000 || sub + 16u + groups * 12u > cmap_len) continue;
+            for (uint32_t g = 0; g < groups; ++g) {
+                const unsigned char* rec = cmap.data() + sub + 16 + g * 12;
+                const uint32_t start = FontBe32(rec), end = FontBe32(rec + 4), glyph = FontBe32(rec + 8);
+                if (cp >= start && cp <= end && glyph + (cp - start)) return true;
+            }
+        }
+    }
+    return false;
+}
+static bool FontFaceUsable(FILE* f, uint32_t face_off, uint32_t file_size) {
+    unsigned char magic[4];
+    if (face_off + 4 > file_size || !FontReadAt(f, (long)face_off, magic, 4)) return false;
+    const bool ttf = magic[0] == 0 && magic[1] == 1 && magic[2] == 0 && magic[3] == 0;
+    const bool otto = std::memcmp(magic, "OTTO", 4) == 0;
+    const bool apple = std::memcmp(magic, "true", 4) == 0 || std::memcmp(magic, "typ1", 4) == 0;
+    if (!ttf && !otto && !apple) return false;
+    uint32_t off = 0, len = 0;
+    if (!FontTable(f, face_off, file_size, "cmap", &off, &len)) return false;
+    if (!FontTable(f, face_off, file_size, "head", &off, &len)) return false;
+    if (!FontTable(f, face_off, file_size, "hhea", &off, &len)) return false;
+    if (!FontTable(f, face_off, file_size, "hmtx", &off, &len)) return false;
+    uint32_t glyf_off = 0, glyf_len = 0, loca_off = 0, loca_len = 0, cff_off = 0, cff_len = 0;
+    const bool glyf = FontTable(f, face_off, file_size, "glyf", &glyf_off, &glyf_len) &&
+                      FontTable(f, face_off, file_size, "loca", &loca_off, &loca_len);
+    const bool cff = FontTable(f, face_off, file_size, "CFF ", &cff_off, &cff_len);
+    if (!glyf && !cff) return false;  // CFF2-only
+    uint32_t cmap_off = 0, cmap_len = 0;
+    if (!FontTable(f, face_off, file_size, "cmap", &cmap_off, &cmap_len)) return false;
+    return FontCmapHas(f, cmap_off, cmap_len, 0x4E2D);  // 中
+}
+static int FontCjkFace(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    const long sz = ftell(f);
+    if (sz < 12) { fclose(f); return -1; }
+    const uint32_t file_size = (uint32_t)sz;
+    unsigned char head[12];
+    if (!FontReadAt(f, 0, head, 12)) { fclose(f); return -1; }
+    int face = -1;
+    if (std::memcmp(head, "ttcf", 4) == 0) {
+        const uint32_t n = FontBe32(head + 8);
+        if (n > 0 && n <= 64 && 12u + n * 4u <= file_size) {
+            for (uint32_t i = 0; i < n; ++i) {
+                unsigned char ob[4];
+                if (!FontReadAt(f, (long)(12u + i * 4u), ob, 4)) break;
+                if (FontFaceUsable(f, FontBe32(ob), file_size)) { face = (int)i; break; }
+            }
+        }
+    } else if (FontFaceUsable(f, 0, file_size)) {
+        face = 0;
+    }
+    fclose(f);
+    return face;
+}
+static bool FontNameLooksCjk(const char* name) {
+    char low[128];
+    size_t i = 0;
+    for (; name[i] && i + 1 < sizeof low; ++i) low[i] = (char)std::tolower((unsigned char)name[i]);
+    low[i] = 0;
+    auto has = [&](const char* s) { return std::strstr(low, s) != nullptr; };
+    if (has("arabic") || has("tibetan") || has("hebrew") || has("thai") || has("emoji")) return false;
+    return has("cjk") || has("hans") || has("hant") || has("fallback") || has("chinese") || has("misans") ||
+           has("miserif") || has("sourcehan") || has("simsun") || has("simhei") || has("msyh") || has("pingfang") ||
+           has("sc-") || has("sc.") || has("-sc") || has("sc_") || (has("noto") && has("sc"));
+}
+static bool TryMergeCjk(ImFontAtlas* atlas, const char* path, float px, const ImWchar* ranges) {
+    const int face = FontCjkFace(path);
+    if (face < 0) {
+        if (access(path, R_OK) == 0) fprintf(stderr, "cjk skip %s\n", path);
+        return false;
+    }
+    ImFontConfig merge;
+    merge.MergeMode = true;
+    merge.PixelSnapH = true;
+    merge.FontNo = face;
+    if (!atlas->AddFontFromFileTTF(path, px, &merge, ranges)) return false;
+    fprintf(stderr, "cjk font %s face %d\n", path, face);
+    return true;
+}
+static bool ScanCjkDir(ImFontAtlas* atlas, const char* dir, float px, const ImWchar* ranges) {
+    DIR* d = opendir(dir);
+    if (!d) return false;
+    bool ok = false;
+    while (dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        if (!FontNameLooksCjk(e->d_name)) continue;
+        const std::string path = std::string(dir) + "/" + e->d_name;
+        if (TryMergeCjk(atlas, path.c_str(), px, ranges)) { ok = true; break; }
+    }
+    closedir(d);
+    return ok;
 }
 
 }  // namespace
@@ -1864,13 +2278,27 @@ void ParseCli(int argc, char** argv) {
     }
 }
 
-// Saves the running machine (off the UI thread), at most every 60 s; called when the app goes to the background.
+// Saves the running machine off the UI thread. A snapshot parks the guest CPU, so it waits
+// until scan/Enter/lookup have finished and the screen has been quiet for a few seconds.
+static bool g_save_deferred = false;
 void AutoSave(bool now) {
     static Uint32 last = 0;
     static std::atomic<bool> busy{false};
     if (g_mode != Mode::Emu || !g_s.resume || !g_guest.have_frame || busy) return;
     const Uint32 t = SDL_GetTicks();
-    if (!now && t - last < 60000) return;
+    if (!now && !g_save_deferred && t - last < 180000u) return;
+    if (cewm::ScanHoldSave()) { g_save_deferred = true; return; }
+    if (!cewm::Host().share_dir.empty()) {
+        struct stat st;
+        if (stat((cewm::Host().share_dir + "/PDA/scan.flag").c_str(), &st) == 0) {
+            g_save_deferred = true;
+            return;
+        }
+    }
+    // Leaving the foreground still saves promptly. A deferred or periodic save waits for quiet.
+    if ((!now || g_save_deferred) && !cewm::EmuQuietFor(8000)) { g_save_deferred = true; return; }
+    if (!g_save_deferred && t - last < (now ? 20000u : 180000u)) return;
+    g_save_deferred = false;
     last = t;
     busy = true;
     std::thread([] { cewm::EmuSnapshot(); busy = false; }).detach();
@@ -1904,7 +2332,7 @@ int main(int argc, char** argv) {
         char lp[600];
         snprintf(lp, sizeof lp, "%s/cewm.log", ConfDir().c_str());
         rename(lp, (std::string(lp) + ".prev").c_str());  // a crash is followed by a relaunch: keep the crashed run's log
-        if (freopen(lp, "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
+        if (freopen(lp, "w", stderr)) setvbuf(stderr, nullptr, _IOLBF, 0);
     }
     {  // debug switch for a device without a terminal: an empty file "debug" next to the settings adds the guest PC (every 2 s) to cewm.log
         const std::string dbg = ConfDir() + "/debug";
@@ -1913,11 +2341,12 @@ int main(int argc, char** argv) {
     SDL_Init(SDL_INIT_VIDEO);
     if (SDL_Locale* locales = SDL_GetPreferredLocales()) {
         cewm::system_russian = cewm::RussianLocale(locales[0].language);
+        cewm::system_chinese = cewm::ChineseLocale(locales[0].language);
         SDL_free(locales);
     }
     if (FILE* f = fopen((ConfDir() + "/language").c_str(), "r")) {
         int choice = 0;
-        if (fscanf(f, "%d", &choice) == 1 && choice >= 0 && choice <= 2) cewm::language = choice;
+        if (fscanf(f, "%d", &choice) == 1 && choice >= 0 && choice <= 3) cewm::language = choice;
         fclose(f);
     }
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) fprintf(stderr, "audio unavailable: %s\n", SDL_GetError());  // the guest runs silent without it
@@ -1931,9 +2360,9 @@ int main(int argc, char** argv) {
     // Phone: fullscreen at the real display size. Laptop: a "virtual phone", i.e. the Note 17's 1080x2400 shown at 1/kVirtScale in a window,
     // so guest size, borders and soft-button bar come out exactly as on the device.
 #ifdef CEWM_ON_PHONE
-    SDL_Window* win = SDL_CreateWindow("CE/WM", 0, 0, dm.w, dm.h, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
+    SDL_Window* win = SDL_CreateWindow("ACE", 0, 0, dm.w, dm.h, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
 #else
-    SDL_Window* win = SDL_CreateWindow("CE/WM", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, kVirtW / kVirtScale,
+    SDL_Window* win = SDL_CreateWindow("ACE", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, kVirtW / kVirtScale,
                                        kVirtH / kVirtScale, SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI);
 #endif
     g_win = win;
@@ -1965,11 +2394,89 @@ int main(int argc, char** argv) {
     AuroraLauncher_ApplyTheme(font_px);
     ImGui::GetStyle().ScaleAllSizes(0.8f);
     static const ImWchar ranges[] = {0x0020, 0x00FF, 0x0400, 0x04FF, 0x2010, 0x205E, 0};
-    if (!io.Fonts->AddFontFromMemoryCompressedTTF(NotoSansBold_compressed_data, NotoSansBold_compressed_size, font_px,
-                                                  nullptr, ranges))
-        io.FontGlobalScale = font_px / 13.f;
+    auto add_latin = [&]() {
+        if (!io.Fonts->AddFontFromMemoryCompressedTTF(NotoSansBold_compressed_data, NotoSansBold_compressed_size, font_px,
+                                                      nullptr, ranges))
+            io.Fonts->AddFontDefault();
+    };
+    add_latin();
+    // The simplified-common range omits some launcher characters, which then draw as '?'.
+    static ImVector<ImWchar> cjk_ranges;
+    if (cjk_ranges.empty()) {
+        ImFontGlyphRangesBuilder b;
+        b.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        b.AddText("«°»АБВГДЗИКМНОПРСТУФХЧЭЯабвгдежзийклмнопрстуфхцчшщъыьэюяё–、。一上下不与两个中临为主义之于五交享仍从他代以件会位体作使侧俄保信修偏像先入共关其内再写准出分切创删利别到制功动包匹区单卷压原发取口可号各名后向吗含启命和商器回固图在坏块型境增壁声处备复外大失头夹始字存安完定实客宽少屏工已常幕并序库度建式强归录微德快态意成或截户所手扫找把抓拟拨择持挂按损换据捷接推摄操支收改放效数整文断新方旋无日时显景更最有未本机权条构标栏校桌模横次正没法注深清满演点版牙状率环现班理生用由电留的盘目知码确示秒称移程空端简系素繁纸线给络统编缩缺网置者背能自色荐菜营虚行表被装西要规解言认设识话语误请读调败起足距跟车转软载辑输辨边运返还这进连退送选通部配里重钮铺错键镜闭问间除随需非面音页顶题首验高黑默（），：？");
+        b.BuildRanges(&cjk_ranges);
+    }
+    auto merge_cjk = [&]() {
+        const char* cjk[] = {
+            "/system/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/NotoSansSC-Regular.ttf",
+            "/product/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansHans-Regular.otf",
+            "/system/fonts/DroidSansFallback.ttf",
+            "/system/fonts/DroidSansFallbackFull.ttf",
+            "/product/fonts/MiSansVF.ttf",
+            "/product/fonts/MiSansRoundedSC.ttf",
+            "/system/fonts/MiSansVF.ttf",
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/msyh.ttf",
+            "C:/Windows/Fonts/simhei.ttf",
+            "C:/Windows/Fonts/simsun.ttc",
+        };
+        for (const char* path : cjk) {
+            if (TryMergeCjk(io.Fonts, path, font_px, cjk_ranges.Data)) return true;
+        }
+        const char* dirs[] = {"/system/fonts", "/product/fonts", "/system/product/fonts", "/system/font"};
+        for (const char* dir : dirs) {
+            if (ScanCjkDir(io.Fonts, dir, font_px, cjk_ranges.Data)) return true;
+        }
+        std::vector<std::string> bundled;
+#ifdef __ANDROID__
+        if (const char* internal = SDL_AndroidGetInternalStoragePath())
+            bundled.push_back(std::string(internal) + "/runtime/ui_cjk.ttf");
+#endif
+        if (const char* dd = getenv("CEWM_DATA_DIR")) bundled.push_back(std::string(dd) + "/ui_cjk.ttf");
+        bundled.push_back("runtime/ui_cjk.ttf");
+        bundled.push_back("app/runtime/ui_cjk.ttf");
+        for (const std::string& path : bundled) {
+            if (TryMergeCjk(io.Fonts, path.c_str(), font_px, cjk_ranges.Data)) return true;
+        }
+        fprintf(stderr, "cjk font missing\n");
+        return false;
+    };
+    merge_cjk();
+    if (!io.Fonts->Build()) {
+        fprintf(stderr, "font atlas failed, rebuilding\n");
+        io.Fonts->Clear();
+        add_latin();
+        const char* fallbacks[4];
+        int nfb = 0;
+#ifdef __ANDROID__
+        static std::string bundled_fb;
+        if (const char* internal = SDL_AndroidGetInternalStoragePath()) {
+            bundled_fb = std::string(internal) + "/runtime/ui_cjk.ttf";
+            fallbacks[nfb++] = bundled_fb.c_str();
+        }
+#endif
+        fallbacks[nfb++] = "runtime/ui_cjk.ttf";
+        fallbacks[nfb++] = "app/runtime/ui_cjk.ttf";
+        bool merged = false;
+        for (int i = 0; i < nfb && !merged; ++i)
+            merged = TryMergeCjk(io.Fonts, fallbacks[i], font_px, cjk_ranges.Data);
+        if (!io.Fonts->Build()) {
+            fprintf(stderr, "font atlas still failed, latin only\n");
+            io.Fonts->Clear();
+            add_latin();
+            io.Fonts->Build();
+        }
+    }
     ImGui_ImplSDL2_InitForOpenGL(win, gl);
     ImGui_ImplOpenGL3_Init("#version 100");
+#ifdef __ANDROID__
+    PrepareBundledPda();
+#endif
     ScanVms();
     if (g_cli.create) {
         OpenEditor(-1);
@@ -1999,10 +2506,48 @@ int main(int argc, char** argv) {
     io.FontGlobalScale = 0.75f;  // the whole UI font runs at 3/4 of the physical-size default
 
     while (!g_quit) {
+        if (g_power_off) {
+            g_power_off = false;
+            g_soft_reset = false;
+            if (g_mode == Mode::Emu) PowerOffEmu();
+        }
         if (g_soft_reset && !g_booting) {
             if (g_boot_thread.joinable()) g_boot_thread.join();
             cewm::EmuSoftReset();
             g_soft_reset = false;
+        }
+        // GDI reads the Chinese font link at startup. pda_setup writes that registry after the shell is up,
+        // so a cold boot resets once the setup log appears and the next start can draw Chinese.
+        if (g_font_reset_pending && !g_font_reset_done && g_mode == Mode::Emu && !g_booting && !g_soft_reset) {
+            const std::string log = cewm::Host().share_dir + "/PDA/setup.log";
+            if (!cewm::Host().share_dir.empty() && IsFile(log)) {
+                if (!g_font_log_at) g_font_log_at = SDL_GetTicks();
+                else if (SDL_GetTicks() - g_font_log_at > 200) {
+                    fprintf(stderr, "font: setup finished, soft reset so GDI loads the Chinese font\n");
+                    g_soft_reset = true;
+                    g_font_reset_done = true;
+                    g_font_reset_pending = false;
+                    g_font_saw_blank = false;
+                    g_font_desk_at = 0;
+                }
+            }
+        }
+        if (g_font_cover && g_mode == Mode::Emu && !g_booting) {
+            const Uint32 now = SDL_GetTicks();
+            if (g_font_cover_at && now - g_font_cover_at > 30000) g_font_cover = false;
+            else if (g_font_reset_done && !g_soft_reset) {
+                if (g_guest.blank) { g_font_saw_blank = true; g_font_desk_at = 0; }
+                else if (g_font_saw_blank && g_guest.have_frame) {
+                    if (!g_font_desk_at) g_font_desk_at = now;
+                    else if (now - g_font_desk_at > 400) {
+                        g_font_cover = false;
+                        const std::string ready = ReadyPath(g_gw, g_gh);
+                        cewm::EmuSnapshot();
+                        if (IsFile(cewm::Host().state_path)) CopyFile(cewm::Host().state_path, ready);
+                        fprintf(stderr, "font: ready image saved\n");
+                    }
+                }
+            }
         }
         for (SDL_Event e; SDL_PollEvent(&e);) {
 #ifndef CEWM_ON_PHONE
@@ -2029,12 +2574,30 @@ int main(int argc, char** argv) {
                 else g_p525_fingers.push_back({id, {(float)fx, (float)fy}});
             }
             ImGui_ImplSDL2_ProcessEvent(&e);
+            if (g_mode == Mode::Emu && g_ime) {
+                if (e.type == SDL_TEXTINPUT) cewm::ImeCommit(e.text.text);
+                else if (e.type == SDL_KEYDOWN) {
+                    const SDL_Keycode sym = e.key.keysym.sym;
+                    if (sym == SDLK_BACKSPACE) cewm::ImeKey(0x08);
+                    else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) cewm::ImeKey(0x0D);
+                    else if (sym == SDLK_DELETE) cewm::ImeKey(0x2E);
+                    else if (sym == SDLK_LEFT) cewm::ImeKey(0x25);
+                    else if (sym == SDLK_RIGHT) cewm::ImeKey(0x27);
+                    else if (sym == SDLK_TAB) cewm::ImeKey(0x09);
+                }
+            }
             if (e.type == SDL_QUIT) g_quit = true;
             // Aurora kills a closed app outright, so save whenever it leaves the foreground.
+            // FOCUS_LOST also fires when the camera activity covers the emulator; that is not a leave.
+#ifdef __ANDROID__
+            if (e.type == SDL_APP_WILLENTERBACKGROUND || (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_MINIMIZED)) AutoSave(true);
+#else
             if (e.type == SDL_APP_WILLENTERBACKGROUND || (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST || e.window.event == SDL_WINDOWEVENT_MINIMIZED))) AutoSave(true);
+#endif
             // Esc on a keyboard or the Android back action returns to the launcher; in the launcher back steps out of the file browser / catalog, then quits.
             if (e.type == SDL_KEYDOWN && (e.key.keysym.sym == SDLK_ESCAPE || e.key.keysym.sym == SDLK_AC_BACK)) {
-                if (g_mode == Mode::Emu) LeaveEmu();
+                if (g_mode == Mode::Emu && g_ime) { g_ime = false; SDL_StopTextInput(); }
+                else if (g_mode == Mode::Emu) LeaveEmu();
                 else if (e.key.keysym.sym == SDLK_AC_BACK) {
                     if (g_view == View::Browse || g_view == View::Catalog) g_view = View::Edit;
                     else if (g_view == View::List) g_quit = true;
@@ -2075,6 +2638,12 @@ int main(int argc, char** argv) {
         }
         ImGui::NewFrame();
         cewm::PollWidgets();
+        if (g_mode == Mode::Emu && !g_booting) {
+            cewm::ScanPollHost();
+            cewm::ScanPump();
+            if (g_save_deferred) AutoSave(true);
+            else AutoSave(false);
+        }
         if (g_resize_w > 0 && g_mode == Mode::Emu && g_guest.have_frame && !g_booting) {  // restored machine at an old size: switch it to the current one
             if (!g_resize_at) g_resize_at = SDL_GetTicks();
             else if (SDL_GetTicks() - g_resize_at > 2500) {
@@ -2110,7 +2679,10 @@ int main(int argc, char** argv) {
             static Uint32 first = SDL_GetTicks();
             if (SDL_GetTicks() - first >= (Uint32)g_cli.shot_after * 1000u) { write_guest_shot(); g_quit = true; }
         }
-        if (g_mode == Mode::Emu && SDL_IsTextInputActive()) SDL_StopTextInput();  // the guest has its own input; a keyboard left up from the launcher's name field is of no use
+        if (g_mode == Mode::Emu) {
+            if (g_ime) { if (!SDL_IsTextInputActive()) SDL_StartTextInput(); }
+            else if (SDL_IsTextInputActive()) SDL_StopTextInput();
+        }
         const Mode before = g_mode;
         if (g_mode == Mode::Launcher && g_view == View::Browse) DrawBrowser(io.DisplaySize.x, io.DisplaySize.y);
         else if (g_mode == Mode::Launcher && g_view == View::Catalog) DrawCatalog(io.DisplaySize.x, io.DisplaySize.y);

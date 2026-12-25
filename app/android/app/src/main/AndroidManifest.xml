@@ -10,7 +10,10 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
-    <application android:label="CE/WM" android:icon="@mipmap/ic_launcher" android:extractNativeLibs="true"
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <application android:label="ACE" android:icon="@mipmap/ic_launcher" android:extractNativeLibs="true"
         android:allowBackup="false" android:hardwareAccelerated="true">
         <activity android:name="ru.erhoof.cewm.MainActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
@@ -20,7 +23,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".PhoneActivity" android:label="CE/WM Phone" android:exported="true" android:launchMode="singleTop">
+        <activity android:name=".ScanActivity" android:exported="false" android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+        <activity android:name=".PhoneActivity" android:label="ACE 电话" android:exported="true" android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.DIAL" />
                 <category android:name="android.intent.category.DEFAULT" />

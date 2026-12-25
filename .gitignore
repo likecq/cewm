@@ -5,6 +5,15 @@ CE-ROMs/
 *.bin
 *.nb0
 *.img
+/devemu_ce6_xp-NK/
+
+# Local PDA payload and the SimSun-derived UI subset stay off the public tree
+/app/pda/
+/app/runtime/ui_cjk.ttf
+
+# Local probe scripts and their output
+/_*.py
+/_*/
 
 # working notes
 plan/

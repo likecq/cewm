@@ -1,7 +1,7 @@
 [submodule "cerf"]
 	path = cerf
 	branch = vendor/cerf
-	url = https://github.com/erhoof/cewm.git
+	url = https://github.com/likecq/cewm.git
 [submodule "dynarmic"]
 	path = dynarmic
 	branch = vendor/dynarmic

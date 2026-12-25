@@ -31,6 +31,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 /* SlirpTimer - what we hand back to libslirp from timer_new. libslirp
    treats it as opaque. We store the callback + arm time. The poll loop
@@ -100,8 +102,15 @@ void cb_unregister_poll_fd(int /*fd*/, void* /*opaque*/) { /* no-op */ }
 /* libslirp v6 socket-aware variants. No-op registration is safe: the
    poll thread re-collects the fd set via slirp_pollfds_fill_socket
    every iteration. */
-void cb_register_poll_socket(slirp_os_socket /*s*/, void* /*opaque*/) { /* no-op */ }
-void cb_unregister_poll_socket(slirp_os_socket /*s*/, void* /*opaque*/) { /* no-op */ }
+void cb_register_poll_socket(slirp_os_socket /*s*/, void* opaque) {
+    /* The poll thread rebuilds the fd set each iteration, but it may already
+       be blocked in poll() on the previous set. Wake it so the new socket is
+       watched immediately. */
+    static_cast<SlirpBackend*>(opaque)->OnSlirpNotify();
+}
+void cb_unregister_poll_socket(slirp_os_socket /*s*/, void* opaque) {
+    static_cast<SlirpBackend*>(opaque)->OnSlirpNotify();
+}
 
 } /* namespace */
 
@@ -238,6 +247,10 @@ void SlirpBackend::OnReady() {
     register_forwards(cfg.network_forward_tcp, 0, "TCP");
     register_forwards(cfg.network_forward_udp, 1, "UDP");
 
+    wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_fd_ < 0) {
+        LOG(Caution, "slirp wake eventfd failed (%d); poll wakeups stay delayed\n", errno);
+    }
     poll_thread_ = std::thread(&SlirpBackend::PollLoop, this);
 }
 
@@ -265,6 +278,10 @@ SlirpBackend::~SlirpBackend() {
     }
     delete cbs_;
     cbs_ = nullptr;
+    if (wake_fd_ >= 0) {
+        close(wake_fd_);
+        wake_fd_ = -1;
+    }
 }
 
 void SlirpBackend::SendFrame(const uint8_t* frame, std::size_t len) {
@@ -285,8 +302,13 @@ void SlirpBackend::SendFrame(const uint8_t* frame, std::size_t len) {
        records and wastes time on NS/SYN to them; pass everything else
        through. */
     if (TryInterceptAaaaQuery(frame, len)) return;
-    std::lock_guard<std::mutex> lk(slirp_mutex_);
-    slirp_input(slirp_, frame, (int)len);
+    {
+        std::lock_guard<std::mutex> lk(slirp_mutex_);
+        slirp_input(slirp_, frame, (int)len);
+    }
+    /* slirp_input may open a host socket or queue guest data. The poll thread
+       will not see that until its current poll() returns unless we wake it. */
+    OnSlirpNotify();
 }
 
 cerf::inet::MacAddress SlirpBackend::GuestMacAddress() const {
@@ -345,6 +367,11 @@ void SlirpBackend::OnSlirpNotify() {
         notified_ = true;
     }
     notify_cv_.notify_one();
+    if (wake_fd_ >= 0) {
+        const uint64_t one = 1;
+        ssize_t n = write(wake_fd_, &one, sizeof(one));
+        (void)n;
+    }
 }
 
 int64_t SlirpBackend::NowMs() const {
@@ -383,7 +410,16 @@ void SlirpBackend::PollLoop() {
             }
         }
 
-        /* Step 3 - block on the registered fds, capped by timeout. */
+        /* Step 3 - block on the registered fds, capped by timeout.
+           The wake fd is polled with the sockets so OnSlirpNotify can
+           interrupt this wait. It is removed before libslirp sees the set. */
+        const size_t sock_count = fds.size();
+        if (wake_fd_ >= 0) {
+            WSAPOLLFD wake{};
+            wake.fd = wake_fd_;
+            wake.events = POLLIN;
+            fds.push_back(wake);
+        }
         int npoll = 0;
         if (!fds.empty()) {
             npoll = WSAPoll(fds.data(), (ULONG)fds.size(),
@@ -393,6 +429,13 @@ void SlirpBackend::PollLoop() {
             notify_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
                                 [this] { return notified_ || stop_.load(); });
             notified_ = false;
+        }
+        if (wake_fd_ >= 0 && fds.size() > sock_count) {
+            if (fds.back().revents & POLLIN) {
+                uint64_t drain = 0;
+                while (read(wake_fd_, &drain, sizeof(drain)) > 0) {}
+            }
+            fds.pop_back();
         }
         if (stop_.load(std::memory_order_acquire)) break;
 

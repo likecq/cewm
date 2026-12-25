@@ -19,6 +19,8 @@ bool EmuGrabFrame(std::vector<uint32_t>& bgra, uint32_t& w, uint32_t& h);
 // (x, y) in guest pixels of a w x h guest screen. With Guest Additions the absolute GA pointer is used (resolution independent), else the stock touch panel.
 void EmuPen(bool down, int x, int y, int w, int h);
 void EmuKey(uint8_t vk, bool up);
+void EmuNoteInput();
+bool EmuQuietFor(int ms);
 bool EmuRunning();
 // Guest Additions only: asks the guest driver to switch to w x h while running (no reset). False if the guest has no GA.
 bool EmuResize(int w, int h);

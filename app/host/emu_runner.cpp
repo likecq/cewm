@@ -21,10 +21,21 @@
 #include "execution/guest_cycle_clock.h"
 #include <cerfengine/guest_engine.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <atomic>
 #include <thread>
+
+namespace {
+std::atomic<int64_t> g_input_ms{0};
+int64_t HostNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
 #include <memory>
 #include <mutex>
 #include <string>
@@ -60,6 +71,19 @@ void EmuStart(const std::string& rom, int w, int h, const std::string& state_pat
             all = b == std::string::npos ? "" : all.substr(b + 1);
         }
     }
+    if (Host().guest_additions && !Host().share_dir.empty()) {
+        const std::string setup = Host().share_dir + "/PDA/pda_setup.exe";
+        struct stat st;
+        if (stat(setup.c_str(), &st) == 0)
+            g_args.push_back("--ga-autorun=\"\\CERF Storage\\PDA\\pda_setup.exe\"");
+        const std::string ime = Host().share_dir + "/PDA/ime_bridge.exe";
+        if (stat(ime.c_str(), &st) == 0)
+            g_args.push_back("--ga-autorun=\"\\CERF Storage\\PDA\\ime_bridge.exe\"");
+    }
+#ifdef __ANDROID__
+    // Guest-driver and kernel debug traces are chatty on an unbuffered phone log and stall the guest.
+    g_args.push_back("--no-log=NET,GUEST,NKDBG,MMU,TLB,JIT,GUEST_HOST");
+#endif
     if (const char* ex = getenv("CEWM_CERF_ARGS")) {  // test hook: extra CERF arguments separated by spaces (e.g. --log=ALL)
         for (std::string all = ex, e; !all.empty();) {
             size_t b = all.find(' ');
@@ -121,6 +145,8 @@ void EmuStop(bool save) {
 void EmuSnapshot() {  // live save: park the CPU, then freeze peripheral workers
     std::lock_guard<std::mutex> lk(g_save_mu);
     if (!g_emu || Host().state_path.empty() || Host().powered_down) return;
+    // Direct stderr, not the CERF ring log: the ring writer can publish park lines late.
+    fprintf(stderr, "snapshot begin\n");
     // EmulationFreeze only stops peripheral workers. Park the CPU too, so the
     // saved registers, RAM and timer deadlines all describe the same instant.
     auto& runner = g_emu->Get<JitRunner>();
@@ -129,9 +155,11 @@ void EmuSnapshot() {  // live save: park the CPU, then freeze peripheral workers
         g_emu->Get<Hibernation>().Save(L"");
     } catch (...) {
         runner.Resume();
+        fprintf(stderr, "snapshot end\n");
         throw;
     }
     runner.Resume();
+    fprintf(stderr, "snapshot end\n");
 }
 
 bool EmuGrabFrame(std::vector<uint32_t>& bgra, uint32_t& w, uint32_t& h) {
@@ -164,8 +192,15 @@ bool EmuResize(int w, int h) {
     return true;
 }
 
+void EmuNoteInput() { g_input_ms.store(HostNowMs(), std::memory_order_relaxed); }
+bool EmuQuietFor(int ms) {
+    const int64_t last = g_input_ms.load(std::memory_order_relaxed);
+    return last == 0 || HostNowMs() - last >= ms;
+}
+
 void EmuPen(bool down, int x, int y, int w, int h) {
     if (!g_emu) return;
+    EmuNoteInput();
     // Guest Additions pointer: the guest driver places the cursor from 0..65535 fractions of its own screen, so it stays right at any resolution
     // (the stock panel's calibration is only good at the native size). It needs the Guest Additions driver to be up.
     auto* gp = g_emu->TryGet<CerfVirtPointer>();
@@ -201,6 +236,7 @@ void EmuPen(bool down, int x, int y, int w, int h) {
 
 void EmuKey(uint8_t vk, bool up) {
     if (!g_emu) return;
+    EmuNoteInput();
     if (getenv("CEWM_INPUT_TRACE")) fprintf(stderr, "[INPUT] key 0x%02X %s\n", vk, up ? "up" : "down");
     if (auto* k = g_emu->TryGet<KeyboardRouter>()) k->OnHostKey(vk, up);
 }
