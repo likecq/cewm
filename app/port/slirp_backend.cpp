@@ -34,6 +34,10 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+/* poll() is not interrupted by the backend condition variable. Keep the wake
+   fd here so the published CERF header does not need a private field. */
+static int g_slirp_wake_fd = -1;
+
 /* SlirpTimer - what we hand back to libslirp from timer_new. libslirp
    treats it as opaque. We store the callback + arm time. The poll loop
    walks the timer list each iteration and fires anything whose expire
@@ -247,8 +251,8 @@ void SlirpBackend::OnReady() {
     register_forwards(cfg.network_forward_tcp, 0, "TCP");
     register_forwards(cfg.network_forward_udp, 1, "UDP");
 
-    wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (wake_fd_ < 0) {
+    g_slirp_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (g_slirp_wake_fd < 0) {
         LOG(Caution, "slirp wake eventfd failed (%d); poll wakeups stay delayed\n", errno);
     }
     poll_thread_ = std::thread(&SlirpBackend::PollLoop, this);
@@ -278,9 +282,9 @@ SlirpBackend::~SlirpBackend() {
     }
     delete cbs_;
     cbs_ = nullptr;
-    if (wake_fd_ >= 0) {
-        close(wake_fd_);
-        wake_fd_ = -1;
+    if (g_slirp_wake_fd >= 0) {
+        close(g_slirp_wake_fd);
+        g_slirp_wake_fd = -1;
     }
 }
 
@@ -367,9 +371,9 @@ void SlirpBackend::OnSlirpNotify() {
         notified_ = true;
     }
     notify_cv_.notify_one();
-    if (wake_fd_ >= 0) {
+    if (g_slirp_wake_fd >= 0) {
         const uint64_t one = 1;
-        ssize_t n = write(wake_fd_, &one, sizeof(one));
+        ssize_t n = write(g_slirp_wake_fd, &one, sizeof(one));
         (void)n;
     }
 }
@@ -414,9 +418,9 @@ void SlirpBackend::PollLoop() {
            The wake fd is polled with the sockets so OnSlirpNotify can
            interrupt this wait. It is removed before libslirp sees the set. */
         const size_t sock_count = fds.size();
-        if (wake_fd_ >= 0) {
+        if (g_slirp_wake_fd >= 0) {
             WSAPOLLFD wake{};
-            wake.fd = wake_fd_;
+            wake.fd = g_slirp_wake_fd;
             wake.events = POLLIN;
             fds.push_back(wake);
         }
@@ -430,10 +434,10 @@ void SlirpBackend::PollLoop() {
                                 [this] { return notified_ || stop_.load(); });
             notified_ = false;
         }
-        if (wake_fd_ >= 0 && fds.size() > sock_count) {
+        if (g_slirp_wake_fd >= 0 && fds.size() > sock_count) {
             if (fds.back().revents & POLLIN) {
                 uint64_t drain = 0;
-                while (read(wake_fd_, &drain, sizeof(drain)) > 0) {}
+                while (read(g_slirp_wake_fd, &drain, sizeof(drain)) > 0) {}
             }
             fds.pop_back();
         }
