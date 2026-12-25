@@ -1,51 +1,62 @@
 # ACE
 
-**Windows Mobile and Windows CE, back on your phone.**
+**在手机上运行 Windows Mobile 和 Windows CE。**
 
-ACE emulates classic handhelds on Android and Aurora OS, with a touch-friendly launcher, saved virtual machines, networking, Chinese UI text, and a camera scanner that types the decoded value into the guest. Based on [CE/WM](https://github.com/erhoof/cewm) and [CERF](https://github.com/gweslab/cerf).
+ACE 基于 [CE/WM](https://github.com/erhoof/cewm) 和 [CERF](https://github.com/gweslab/cerf)，可在 Android 和 Aurora OS 上模拟经典掌上设备。源码位于 [likecq/cewm](https://github.com/likecq/cewm)。仓库和公开构建都不包含 ROM 镜像。
 
-Source for this fork is at [likecq/cewm](https://github.com/likecq/cewm). ROM images are not included.
+## 本次优化
 
-<p align="center">
-  <img src="screenshots/android-wm614.jpg" width="30%" alt="Windows Mobile 6.1.4 running on Android with an extended display">
-  <img src="screenshots/android-asus-p525.jpg" width="30%" alt="ASUS P525 emulation with Windows Mobile and its on-screen T9 keypad">
-  <img src="screenshots/android-vm-list.jpg" width="30%" alt="CE/WM launcher showing two virtual machines and the soft reset control">
-</p>
+相对上游 CE/WM，这一版主要做了这些调整：
 
-## What you can do
+- 应用名称改为 **ACE**，启动图标改为当前圆形标志。
+- 启动器增加中文界面。关于页可选择中文、英文、俄文或跟随系统；中文系统默认显示中文。
+- 关于页补充作者说明：By like，四川酷赛科技有限公司。
+- 客机支持中文显示。英文 Windows CE 可通过字体链接显示中文，避免打开中文程序后文字空白。
+- Android 启动时会挑选系统里真正能用的中文字体。遇到只有 CFF2 字形的字体时跳过，避免 Android 15 上启动即闪退。
+- Android 原生库按 16 KB 页对齐，兼容使用 16 KB 页面的 Android 15 设备。
+- 增加手机相机扫码。使用 zxing-cpp 识别条码和二维码，识别成功后把完整内容一次性送入当前输入框，并自动回车。
+- 扫码界面支持连续识别和点击对焦。二维码优先在画面中心识别，并提高预览分辨率；必要时改用备用二值化和去噪。
+- 扫码后的网络等待做了唤醒处理，粘贴完成后不必再空等下一次轮询。
+- 客机运行界面增加扫码按钮，下方是较小的回车按钮。
+- 保留屏幕输入法，可向客机送入中文。
+- 虚拟机声音默认开启。
+- 关机按钮改为彻底关闭 CE。拨号、挂断键分别用于重启和关机，房子键返回 CE 桌面。
+- CE 空闲循环改为等待，降低桌面空转时的占用。
+- 首次启动完成后保留可恢复镜像。之后再次启动直接恢复，不再重复冷启动和字体复位。
 
-- Run Microsoft Device Emulator images and supported ASUS P525, Compaq iPAQ, HP Jornada 720, and Siemens SIMpad systems.
-- Install **Windows Mobile 6.1.4 QVGA** from the empty launcher with one tap, choose another image from the online catalog, or import your own ROM.
-- Save and resume each VM independently. Use **Soft reset** on Device Emulator to reboot without erasing its RAM-backed user data.
-- Keep a ROM's original width while extending the guest display to fill your phone. This is the default for new Device Emulator VMs.
-- Use Guest Additions for a shared folder, NAT networking, and display resizing. An optional HTTP proxy lets the host retrieve HTTPS pages for older guest browsers.
-- Use on-screen navigation buttons or the ASUS P525 T9 keypad.
-- Choose **English**, **Russian**, **Chinese**, or **System default** in About. Russian and Chinese system locales select those languages; other locales select English.
-- On Android, open the camera scanner to decode a barcode or QR code and paste the whole value into the focused guest field, followed by Enter.
+## 可以做什么
 
-Unicorn JIT is enabled by default for new Device Emulator VMs. Other device families use the interpreter; JIT is disabled for them. Existing VMs retain their saved CPU choice.
+- 运行 Microsoft Device Emulator 镜像，以及已支持的 ASUS P525、Compaq iPAQ、HP Jornada 720 和 Siemens SIMpad 系统。
+- 在空的启动器里一键安装 **Windows Mobile 6.1.4 QVGA**，也可以从在线目录选择其他镜像，或导入自己的 ROM。
+- 分别保存和恢复每一台虚拟机。Device Emulator 可用 **软复位** 重启，同时保留内存中的用户数据。
+- 保持 ROM 原始宽度，并把客机画面扩展到铺满手机。新建的 Device Emulator 虚拟机默认这样做。
+- 通过 Guest Additions 使用共享文件夹、NAT 网络和画面尺寸调整。可选的 HTTP 代理能让旧版客机浏览器访问 HTTPS 页面。
+- 使用屏幕导航键，或 ASUS P525 的 T9 键盘。
+- 在 Android 上打开相机扫码，把条码或二维码内容送进当前客机输入框，并发送回车。
 
-## Install on Android
+新建的 Device Emulator 虚拟机默认启用 Unicorn JIT。其他设备类型使用解释器，这些机型的 JIT 保持关闭。已有虚拟机会继续使用原来保存的 CPU 选项。
 
-The APK targets **64-bit ARM devices running Android 8.0 or later**. Build it from this repository, install it, and open ACE.
+## 在 Android 上安装
 
-On the first screen, tap **Install WM 6.1.4 QVGA**. The app downloads, verifies, unpacks, and creates the VM. Alternatively, use **Create VM** to import an image or browse the catalog. No ROM is bundled in the APK or this repository; image rights remain with their owners.
+安装包面向 **Android 8.0 及以上的 64 位 ARM 设备**。请从本仓库自行构建，安装后打开 ACE。
 
-Android's **All files access** setting lets the ROM browser read Downloads and lets you share that folder with a guest. App-specific VM storage does not require that access. There is no phone-state permission request at startup. Real cellular calling is experimental, requires a separate opt-in through **About → Phone / WM calls**, and asks for call access and the default phone role. SMS is not implemented.
+第一次进入时，可点 **安装 WM 6.1.4 QVGA**。应用会下载、校验、解包并创建虚拟机。也可以点 **创建虚拟机** 导入镜像，或浏览目录。ROM 不随安装包或本仓库提供，镜像权利归原权利人所有。
 
-## Saved machines and recovery
+Android 的 **所有文件访问** 权限用于让 ROM 浏览器读取下载目录，并把该目录共享给客机。应用自己的虚拟机存储不需要这项权限。启动时不会申请电话状态权限。真实蜂窝通话仍是实验功能，需要在 **关于 → 电话 / WM 通话** 里单独打开，并申请通话权限和默认电话角色。短信尚未实现。
 
-Each VM has its own directory containing its ROM, settings, saved machine, and `Storage` shared folder. On Android these live below the app's external files directory in `Documents/CEWM`; on Aurora they live in `~/Documents/CEWM`.
+## 已保存的机器和恢复
 
-To recover a stuck Device Emulator guest, return to the launcher and use **Soft reset**. **Erase data** discards the saved machine and starts fresh. **Erase NAND** on ASUS P525 restores its writable storage to a blank image. Back up the VM directory before using either erase action. Uninstalling the Android app or clearing its data also removes its app-specific VMs.
+每台虚拟机都有自己的目录，里面是 ROM、设置、已保存的机器状态和 `Storage` 共享文件夹。Android 上这些内容位于应用外部文件目录下的 `Documents/CEWM`；Aurora 上位于 `~/Documents/CEWM`。
 
-Soft reset preserves RAM; it cannot repair a corrupted guest filesystem. Device Emulator currently persists its user data through whole-machine snapshots rather than a separate NAND image.
+Device Emulator 客机卡住时，回到启动器使用 **软复位**。**清除数据** 会丢掉已保存的机器并重新开始。ASUS P525 上的 **清除 NAND** 会把可写存储恢复成空白镜像。使用这两种清除操作前，请先备份虚拟机目录。卸载 Android 应用或清除其数据，也会删除应用自己的虚拟机。
 
-## Build with Gradle
+软复位会保留内存，但不能修复已经损坏的客机文件系统。Device Emulator 目前通过整机快照保存用户数据，而不是单独的 NAND 镜像。
 
-Use Linux, **JDK 17**, **Gradle 8.1.1**, Android SDK platform **34**, NDK **r27c**, CMake, Ninja, and Git. Gradle packages the Android app after the native libraries and runtime assets are prepared. Build configuration is in `app/android`; no helper build scripts or local SDK settings are committed.
+## 用 Gradle 构建
 
-Clone the project and the SDL2 dependency:
+需要 Linux、**JDK 17**、**Gradle 8.1.1**、Android SDK platform **34**、NDK **r27c**、CMake、Ninja 和 Git。Gradle 会在原生库和运行资源准备好之后打包 Android 应用。构建配置在 `app/android`。仓库不提交辅助构建脚本和本机 SDK 设置。
+
+克隆项目和 SDL2 依赖：
 
 ```sh
 git clone --recurse-submodules https://github.com/likecq/cewm.git
@@ -59,11 +70,11 @@ export ANDROID_HOME=/path/to/android-sdk
 export ANDROID_NDK=/path/to/android-ndk-r27c
 ```
 
-Build the patched Unicorn 2.1.4 dependency. Use a fresh checkout so the patches are applied once:
+构建打过补丁的 Unicorn 2.1.4。请使用新的检出目录，这样补丁只应用一次：
 
 ```sh
 git clone --branch 2.1.4 --depth 1 https://github.com/unicorn-engine/unicorn.git /tmp/cewm-unicorn
-# Run from the ACE repository root:
+# 在 ACE 仓库根目录执行：
 git -C /tmp/cewm-unicorn apply "$PWD/app/engine/unicorn-fast.patch" "$PWD/app/engine/unicorn-cewm.patch"
 cmake -S /tmp/cewm-unicorn -B /tmp/cewm-unicorn-build -G Ninja   \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
@@ -76,7 +87,7 @@ cmake --build /tmp/cewm-unicorn-build -j1
 cmake --install /tmp/cewm-unicorn-build
 ```
 
-Build the native libraries and prepare the app's assets:
+构建原生库并准备应用资源：
 
 ```sh
 cmake -S app -B app/build/android -G Ninja   \
@@ -92,24 +103,24 @@ cp -r app/runtime app/android/app/src/main/assets/
 (cd app/runtime && find . -type f | sed 's|^\./||') > app/android/app/src/main/assets/runtime.lst
 ```
 
-Then build the APK with Gradle:
+然后用 Gradle 构建 APK：
 
 ```sh
 gradle -p app/android --no-daemon --max-workers=1 assembleDebug
 ```
 
-The result is `app/android/app/build/outputs/apk/debug/app-debug.apk`. This uses Android's debug signing. Keep private release keys outside the repository. The complete source archive attached to the release also includes SDL2 and patched Unicorn; use its Unicorn source directly without reapplying patches.
+结果是 `app/android/app/build/outputs/apk/debug/app-debug.apk`。这里使用 Android 调试签名。正式签名密钥不要放进仓库。发布页附带的完整源码包还包含 SDL2 和打过补丁的 Unicorn；直接使用其中的 Unicorn 源码，不要再次打补丁。
 
-Ported CERF, libCerfEngine, and dynarmic snapshots are pinned as Git submodules and hosted on the `vendor/cerf`, `vendor/libcerfengine`, and `vendor/dynarmic` branches of this repository. Dear ImGui, libslirp, and curl headers are included in `app/third_party`.
+移植后的 CERF、libCerfEngine 和 dynarmic 以 Git 子模块固定，并放在本仓库的 `vendor/cerf`、`vendor/libcerfengine` 和 `vendor/dynarmic` 分支。Dear ImGui、libslirp 和 curl 头文件位于 `app/third_party`。
 
-## Status
+## 状态
 
-Android installation and launcher behavior have been exercised on a Pixel 8. Local tests cover CPU/MMU behavior, modem parsing, locale and settings policies, snapshots, and Device Emulator warm reboot. Compatibility depends on the ROM and board. Real cellular call handling, device-specific input, and idle battery consumption still need wider testing.
+Android 安装和启动器行为已在 Pixel 8 上验证。本地测试覆盖 CPU/MMU 行为、调制解调器解析、语言和设置策略、快照，以及 Device Emulator 热重启。兼容性取决于 ROM 和主板。真实蜂窝通话、设备相关输入和空闲耗电仍需要更多机型验证。
 
-For a useful bug report, include your device, Android/Aurora version, board and ROM version, whether Guest Additions and JIT are enabled, and steps to reproduce. Do not upload ROMs or private guest data.
+提交问题时，请写明设备、Android/Aurora 版本、主板和 ROM 版本、是否启用 Guest Additions 和 JIT，以及复现步骤。不要上传 ROM 或私有客机数据。
 
-## Credits and licensing
+## 致谢和许可
 
-Created by **Pavel Bibichenko** ([@erhoof](https://github.com/erhoof)). Thanks to **@sashikknox** for the Dear ImGui launcher template.
+原项目由 **Pavel Bibichenko**（[@erhoof](https://github.com/erhoof)）创建。感谢 **@sashikknox** 提供 Dear ImGui 启动器模板。本分支的优化和关于页作者说明为 By like、四川酷赛科技有限公司。
 
-Built with CERF / libCerfEngine, Unicorn, dynarmic, libslirp, Dear ImGui, and SDL2. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). The Unicorn-enabled Android release is distributed under GPLv2; third-party components retain their own notices. Windows Mobile, Windows CE, and device firmware are not covered by the project's license.
+构建使用了 CERF / libCerfEngine、Unicorn、dynarmic、libslirp、Dear ImGui 和 SDL2。见 [LICENSE](LICENSE) 和 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。启用 Unicorn 的 Android 版本按 GPLv2 分发；第三方组件保留各自的声明。Windows Mobile、Windows CE 和设备固件不在本项目许可范围内。
